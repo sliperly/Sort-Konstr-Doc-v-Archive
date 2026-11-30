@@ -98,6 +98,16 @@ def visual_key(name: str) -> str:
     return re.sub(r"\s+", " ", s).strip(" .")
 
 
+def loose_key(name: str) -> str:
+    """Самый свободный ключ: как visual_key, но без знаков препинания (только буквы и цифры, через пробел)."""
+    return re.sub(r"[^0-9a-zа-я]+", " ", visual_key(name)).strip()
+
+
+def has_unsafe_chars(name: str) -> bool:
+    """В названии есть символы, недопустимые в имени папки или файла Windows."""
+    return any(ch in WIN_ILLEGAL or ord(ch) < 32 for ch in name)
+
+
 def diff_chars(a: str, b: str, limit: int = 4) -> str:
     """Какие именно символы отличаются между двумя названиями (с Unicode-кодами)."""
     parts = []

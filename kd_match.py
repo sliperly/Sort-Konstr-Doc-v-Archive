@@ -1,0 +1,399 @@
+"""
+Сопоставление папок и файлов архива со структурой УНФ. Только чтение, диск не затрагивается.
+
+Папки сопоставляются по уровням, сверху вниз: сегмент имени папки ищется среди
+дочерних групп уже найденной родительской группы. Чем строже совпадение, тем лучше:
+  0 — имя совпало полностью;
+  1 — отличается регистром или пробелами;
+  2 — отличается символами (ё/е, латиница вместо кириллицы, × вместо х);
+  3 — отличаются знаки препинания или запрещённые символы (например, «/» и «,»).
+Файлы привязываются к изделию только по коду НФ-XXXXXXXX. Артикул и название
+используются лишь для подсказок по переименованию файлов без кода.
+"""
+
+import difflib
+import os
+import posixpath
+import re
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+
+from kd_names import diff_chars, has_unsafe_chars, loose_key, visual_key, win_key
+from kd_unf import ERR, INFO, WARN
+
+ROOT = ""   # условный «родитель» верхних групп: сам корень архива
+ROOT_LABEL = "(корень архива)"
+
+# Код в имени файла. Допускается латинская H вместо кириллической Н: такой код находится,
+# но помечается как ошибка набора.
+CODE_IN_NAME = re.compile(r"[НH][ФΦ]-(\d{8})(?!\d)")
+
+FOLDER_SUGGEST_CUTOFF = 0.75     # похожесть имён папок для подсказки «опечатка?»
+FILE_SUGGEST_MIN_RATIO = 0.5     # минимальная похожесть названия для подсказки по файлу без кода
+FILE_SUGGEST_MAX_CANDIDATES = 1500
+NOISE_WORDS = {"копия", "copy"}
+
+KEYFUNCS = (lambda s: s, win_key, visual_key, loose_key)   # уровни совпадения 0..3
+
+STATUS_OK = "совпадает"
+STATUS_CASE = "отличается регистром или пробелами"
+STATUS_CHARS = "отличается символами (ё/е, латиница/кириллица, ×/х)"
+STATUS_PUNCT = "отличается знаками препинания или запрещёнными символами"
+STATUS_NONE = "нет в структуре"
+STATUS_AMBIG = "неоднозначно: одинаковые названия групп в УНФ"
+STATUS_INSIDE = "внутри папки не из структуры"
+LEVEL_STATUS = (STATUS_OK, STATUS_CASE, STATUS_CHARS, STATUS_PUNCT)
+
+
+# ---------------------------------------------------------------------------
+# Ожидаемая структура
+# ---------------------------------------------------------------------------
+
+@dataclass
+class ExpGroup:
+    code: str
+    title: str
+    parent: str          # код родительской группы или ROOT
+    parts: tuple         # путь из названий групп от верхнего уровня
+    direct: int          # действующих изделий прямо в группе
+    total: int           # действующих изделий в группе и вложенных
+
+
+class Expected:
+    """Папки, которые должны быть в архиве по структуре УНФ (группа «Товары», только действующие изделия)."""
+
+    def __init__(self):
+        self.groups: dict = {}
+        self.children = defaultdict(list)
+        self._index: dict = {}
+        self.leaf = defaultdict(list)        # loose_key(названия) -> [путь группы]
+
+    def build_index(self) -> None:
+        for parent, codes in self.children.items():
+            idx = [defaultdict(list) for _ in KEYFUNCS]
+            for code in codes:
+                title = self.groups[code].title
+                for level, fn in enumerate(KEYFUNCS):
+                    idx[level][fn(title)].append(code)
+            self._index[parent] = idx
+        for g in self.groups.values():
+            self.leaf[loose_key(g.title)].append("/".join(g.parts))
+
+    def match_segment(self, parents, seg):
+        """Ищет сегмент среди детей родителей. Возвращает (коды групп, уровень совпадения)."""
+        for level, fn in enumerate(KEYFUNCS):
+            key = fn(seg)
+            if not key:
+                continue
+            found = []
+            for p in parents:
+                idx = self._index.get(p)
+                if idx:
+                    found.extend(idx[level].get(key, []))
+            if found:
+                return found, level
+        return [], None
+
+
+def build_expected(tree, scope, root_codes, metrics) -> Expected:
+    exp = Expected()
+    for code, (node, parts) in scope.items():
+        if not node.is_group or code in root_codes:
+            continue
+        parent = ROOT if node.parent in root_codes else node.parent
+        exp.groups[code] = ExpGroup(code, node.name.strip(), parent, tuple(parts),
+                                    metrics["direct"][code], metrics["total"][code])
+        exp.children[parent].append(code)
+    exp.build_index()
+    return exp
+
+
+# ---------------------------------------------------------------------------
+# Папки на диске
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FolderInfo:
+    path: str
+    status: str
+    codes: list                  # коды найденных групп УНФ (несколько — если неоднозначно)
+    level: int = None
+    detail: str = ""
+    suggestion: str = ""
+    files_direct: int = 0
+    files_total: int = 0
+    dup_note: str = ""
+
+
+def _fmt_paths(paths, limit=3) -> str:
+    shown = " | ".join(paths[:limit])
+    return shown + (" | ..." if len(paths) > limit else "")
+
+
+def _suggest_folder(parents, seg, exp):
+    """Для папки, которой нет в структуре: (подсказка, подробности)."""
+    siblings = [c for p in parents for c in exp.children.get(p, [])]
+    keys = {}
+    for c in siblings:
+        keys.setdefault(loose_key(exp.groups[c].title), c)
+    close = difflib.get_close_matches(loose_key(seg), list(keys), n=1, cutoff=FOLDER_SUGGEST_CUTOFF)
+    if close:
+        title = exp.groups[keys[close[0]]].title
+        ratio = difflib.SequenceMatcher(None, loose_key(seg), close[0]).ratio()
+        return (f"возможно, переименовать в «{title}» ({ratio:.0%}): опечатка или старое название",
+                "отличия: " + diff_chars(seg, title))
+    same = exp.leaf.get(loose_key(seg), [])
+    if same:
+        return "", f"папка с таким именем в структуре находится здесь: {_fmt_paths(same)}"
+    return "", ""
+
+
+def analyze_folders(folders, files, exp: Expected):
+    """
+    Сопоставляет папки диска со структурой.
+    Возвращает ({путь: FolderInfo}, коллизии, ожидаемые-но-отсутствующие группы).
+    """
+    direct = Counter(f.folder for f in files)
+    total = Counter(direct)
+    ordered = sorted(folders, key=lambda p: (p.count("/"), p.casefold()))
+    for path in sorted(folders, key=lambda p: p.count("/"), reverse=True):
+        parent = path.rpartition("/")[0]
+        if parent:
+            total[parent] += total[path]
+
+    result: dict = {}
+    for path in ordered:
+        parent_path, _, seg = path.rpartition("/")
+        if parent_path == "":
+            parents = [ROOT]
+        else:
+            pinfo = result.get(parent_path)
+            if pinfo is None or not pinfo.codes:
+                result[path] = FolderInfo(path, STATUS_INSIDE, [], None,
+                                          files_direct=direct[path], files_total=total[path])
+                continue
+            parents = pinfo.codes
+
+        codes, level = exp.match_segment(parents, seg)
+        info = FolderInfo(path, STATUS_NONE, [], None, files_direct=direct[path], files_total=total[path])
+        if not codes:
+            info.suggestion, info.detail = _suggest_folder(parents, seg, exp)
+        elif len(set(codes)) > 1:
+            info.status, info.codes, info.level = STATUS_AMBIG, list(dict.fromkeys(codes)), level
+            info.detail = "группы УНФ: " + "; ".join(f"{c} «{'/'.join(exp.groups[c].parts)}»" for c in info.codes)
+            info.suggestion = "сделать названия групп в УНФ различающимися"
+        else:
+            info.codes, info.level = [codes[0]], level
+            info.status = LEVEL_STATUS[level]
+            if level > 0:
+                title = exp.groups[codes[0]].title
+                info.detail = f"в структуре: «{title}»; отличия: " + diff_chars(seg, title)
+                if has_unsafe_chars(title):
+                    info.suggestion = ("название в УНФ содержит символы, недопустимые в имени папки; "
+                                       "правило замены ещё не принято")
+                else:
+                    info.suggestion = f"переименовать в «{title}»"
+        result[path] = info
+
+    # Несколько папок диска на одну группу УНФ
+    by_group = defaultdict(list)
+    for info in result.values():
+        if len(info.codes) == 1 and info.status in LEVEL_STATUS:
+            by_group[(posixpath.dirname(info.path), info.codes[0])].append(info)
+    collisions = []
+    for infos in by_group.values():
+        if len(infos) > 1:
+            collisions.append(infos)
+            for info in infos:
+                others = [o.path.rpartition("/")[2] for o in infos if o is not info]
+                info.dup_note = "несколько папок на одну группу УНФ; рядом: " + "; ".join(f"«{o}»" for o in others)
+
+    matched = {c for info in result.values() for c in info.codes}
+    missing = [g for code, g in exp.groups.items() if g.direct > 0 and code not in matched]
+    return result, collisions, missing
+
+
+# ---------------------------------------------------------------------------
+# Подсказки по переименованию для файлов без кода
+# ---------------------------------------------------------------------------
+
+class NameSuggester:
+    """Ищет в действующей номенклатуре позиции, похожие на имя файла без кода."""
+
+    def __init__(self, scope):
+        self.items = []
+        self.index = defaultdict(set)
+        for code, (node, parts) in scope.items():
+            if node.is_group:
+                continue
+            tokens = loose_key(node.name).split()
+            i = len(self.items)
+            self.items.append((code, " ".join(tokens), "/".join(parts) or ROOT_LABEL, node.name.strip()))
+            for t in set(tokens):
+                if len(t) >= 2:
+                    self.index[t].add(i)
+
+    def suggest(self, stem: str) -> str:
+        tokens = [t for t in loose_key(stem).split() if t not in NOISE_WORDS]
+        nums = [t for t in tokens if any(c.isdigit() for c in t) and len(t) >= 2]
+        words = [t for t in tokens if not any(c.isdigit() for c in t) and len(t) >= 4]
+
+        known_nums = sorted((t for t in nums if t in self.index), key=lambda t: len(self.index[t]))
+        if known_nums:
+            cand = set(self.index[known_nums[0]])
+            for t in known_nums[1:4]:
+                cand &= self.index[t]
+        else:
+            known_words = sorted((t for t in words if t in self.index), key=lambda t: len(self.index[t]))
+            if not known_words:
+                return ""
+            cand = set(self.index[known_words[0]])
+            for t in known_words[1:3]:
+                cand &= self.index[t]
+        if not cand or len(cand) > FILE_SUGGEST_MAX_CANDIDATES:
+            return ""
+
+        joined = " ".join(tokens)
+        scored = sorted(((difflib.SequenceMatcher(None, joined, self.items[i][1]).ratio(), i) for i in cand),
+                        reverse=True)
+        top = [(r, i) for r, i in scored[:3] if r >= FILE_SUGGEST_MIN_RATIO]
+        return "; ".join(f"{self.items[i][0]} «{self.items[i][3][:70]}» ({r:.0%}) → {self.items[i][2]}"
+                         for r, i in top)
+
+
+# ---------------------------------------------------------------------------
+# Файлы на диске
+# ---------------------------------------------------------------------------
+
+@dataclass
+class FileFinding:
+    kind: str
+    severity: str
+    file: object
+    codes: tuple = ()
+    expected_folder: str = ""
+    folder_status: str = ""
+    detail: str = ""
+    suggestion: str = ""
+
+
+def find_codes(name: str):
+    """Коды НФ в имени файла: [(канонический код, как написано в имени)], без повторов."""
+    seen, out = set(), []
+    for m in CODE_IN_NAME.finditer(name):
+        code = "НФ-" + m.group(1)
+        if code not in seen:
+            seen.add(code)
+            out.append((code, m.group(0)))
+    return out
+
+
+def _path_of(parts) -> str:
+    return "/".join(parts) if parts else ROOT_LABEL
+
+
+def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=None):
+    """
+    Проверяет каждый файл. Возвращает (находки, статистика, {код: [файлы]}).
+    Изделие определяется только по коду НФ.
+    """
+    findings: list = []
+    stats = Counter()
+    by_code = defaultdict(list)
+
+    for f in files:
+        stats["файлов"] += 1
+        found = find_codes(f.name)
+        finfo = folder_info.get(f.folder) if f.folder else None
+        folder_status = finfo.status if finfo else ("корень архива" if not f.folder else "")
+
+        for canonical, raw in found:
+            by_code[canonical].append(f)
+            if raw != canonical:
+                findings.append(FileFinding(
+                    "код набран латинской буквой", WARN, f, (canonical,), "", folder_status,
+                    f"в имени «{raw}», нужно «{canonical}»; отличия: " + diff_chars(raw, canonical),
+                    f.name.replace(raw, canonical)))
+
+        # --- нет кода ---
+        if not found:
+            stats["без кода"] += 1
+            stem = os.path.splitext(f.name)[0]
+            hint = suggester.suggest(stem) if suggester else ""
+            findings.append(FileFinding(
+                "нет кода НФ", WARN, f, (), "", folder_status,
+                "по имени файла изделие не определить; файл не переносится",
+                ("кандидаты: " + hint) if hint else "подходящих позиций в действующей номенклатуре не найдено"))
+            continue
+
+        # --- несколько разных кодов ---
+        if len(found) > 1:
+            stats["несколько кодов"] += 1
+            parts = []
+            for code, _raw in found:
+                node = tree.nodes.get(code)
+                if node is None:
+                    parts.append(f"{code}: нет в УНФ")
+                elif code in scope:
+                    parts.append(f"{code}: {_path_of(scope[code][1])}")
+                else:
+                    parts.append(f"{code}: вне области работы")
+            findings.append(FileFinding(
+                "несколько разных кодов", WARN, f, tuple(c for c, _ in found), "", folder_status,
+                "; ".join(parts), "оставить один код или разделить файл по изделиям"))
+            continue
+
+        # --- ровно один код ---
+        code = found[0][0]
+        node = tree.nodes.get(code)
+        if node is None:
+            stats["код не найден в УНФ"] += 1
+            findings.append(FileFinding("код не найден в УНФ", ERR, f, (code,), "", folder_status,
+                                        "такого кода нет в выгрузке: опечатка или позиция удалена",
+                                        "проверить код"))
+            continue
+        if node.is_group:
+            stats["код группы"] += 1
+            findings.append(FileFinding("код принадлежит группе, а не изделию", ERR, f, (code,), "", folder_status,
+                                        f"{code} — группа «{node.name.strip()}»", "проверить код"))
+            continue
+        if node.invalid:
+            stats["вне области: недействительно"] += 1
+            findings.append(FileFinding("вне области работы: изделие недействительно", INFO, f, (code,), "",
+                                        folder_status, f"«{node.name.strip()}» помечено «Недействительна»", ""))
+            continue
+        if code not in scope:
+            stats["вне области: не «Товары»"] += 1
+            findings.append(FileFinding("вне области работы: изделие не в «Товарах»", INFO, f, (code,), "",
+                                        folder_status, f"«{node.name.strip()}» не относится к группе «Товары»", ""))
+            continue
+
+        # действующее изделие в «Товарах»: проверяем место и формат имени
+        expected_folder = _path_of(scope[code][1])
+        want = ROOT if node.parent in root_codes else node.parent
+        current = [ROOT] if not f.folder else (finfo.codes if finfo else [])
+        if want in current:
+            stats["на своём месте"] += 1
+        else:
+            stats["не на своём месте"] += 1
+            if not f.folder:
+                where = "лежит в корне архива"
+            elif finfo and finfo.codes:
+                where = "лежит в группе «" + "/".join(exp.groups[finfo.codes[0]].parts) + "»"
+            else:
+                where = "лежит в папке, которой нет в структуре"
+            findings.append(FileFinding("файл не на своём месте", WARN, f, (code,), expected_folder, folder_status,
+                                        where, f"перенести в «{expected_folder}»"))
+
+        stem, ext = os.path.splitext(f.name)
+        expected_stem = f"{code} {node.name.strip()}"
+        if visual_key(stem) != visual_key(expected_stem):
+            stats["имя не по формату"] += 1
+            starts = visual_key(stem).startswith(visual_key(code))
+            kind = "название в имени файла отличается от УНФ" if starts else "код не в начале имени файла"
+            suggestion = expected_stem + ext
+            if has_unsafe_chars(expected_stem):
+                suggestion += " (в названии из УНФ есть недопустимые символы; правило замены не принято)"
+            findings.append(FileFinding(kind, INFO, f, (code,), expected_folder, folder_status,
+                                        "формат имени: «НФ-XXXXXXXX Название из УНФ»", suggestion))
+    return findings, stats, by_code
