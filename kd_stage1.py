@@ -59,20 +59,27 @@ def path_str(parts) -> str:
 def build_scope(tree):
     """
     Возвращает (корневые коды, {код: (узел, путь)}) для группы «Товары».
+    Корень определяется КОДОМ (ROOT_GROUP_CODE): если строки корня в выгрузке нет,
+    используется виртуальный корень, и его дети образуют область работы.
     Недействительные изделия в область работы не входят; группы остаются.
     """
-    key = visual_key(ROOT_GROUP_NAME)
-    roots = [n for n in tree.roots() if visual_key(n.name) == key]
-    if not roots:
-        raise UnfFormatError(f"в выгрузке нет корневой группы «{ROOT_GROUP_NAME}»; "
-                             f"корневые группы: {', '.join(n.name.strip() for n in tree.roots())}")
+    root_code = tree.root_code()
     scope = {}
-    for root in roots:
-        for node, parts in tree.walk(root.code):
-            if node.invalid and not node.is_group:
-                continue
-            scope[node.code] = (node, parts)
-    return {r.code for r in roots}, scope
+    # Виртуальный корень «Товары» включаем в область работы синтетической записью,
+    # чтобы изделия прямо под «Товарами» (parent == root_code) корректно учитывались
+    # в group_metrics и попадали в корень архива.
+    if root_code not in tree.nodes:
+        from kd_unf import Node
+        scope[root_code] = (Node(code=root_code, name=ROOT_GROUP_NAME, parent=None,
+                                 is_group=True, invalid=False, no_price=False, row=0), [])
+    for node, parts in tree.walk(root_code):
+        if node.invalid and not node.is_group:
+            continue
+        scope[node.code] = (node, parts)
+    if len(scope) <= 1:
+        raise UnfFormatError(f"в выгрузке нет корневой группы «{ROOT_GROUP_NAME}» (код {root_code}); "
+                             f"корневые группы: {', '.join(n.name.strip() for n in tree.roots())}")
+    return {root_code}, scope
 
 
 def invalid_in_goods(tree, root_codes) -> int:
@@ -100,7 +107,8 @@ def group_metrics(tree, scope) -> dict:
             p = node.parent
             while p is not None and p in scope:
                 total[p] += 1
-                p = tree.nodes[p].parent
+                pn = tree.nodes.get(p)
+                p = pn.parent if pn is not None else None
     return {"direct": direct, "total": total, "subgroups": subgroups,
             "over": over, "maxlen": maxlen, "file_lengths": file_lengths}
 
@@ -108,6 +116,24 @@ def group_metrics(tree, scope) -> dict:
 # ---------------------------------------------------------------------------
 # Проблемы названий
 # ---------------------------------------------------------------------------
+
+def _has_active_children(tree, group_code, scope) -> bool:
+    """Есть ли в группе и её потомках хотя бы одно действующее изделие (в т.ч. вложенное)."""
+    stack = [group_code]
+    seen = set()
+    while stack:
+        code = stack.pop()
+        if code in seen:
+            continue
+        seen.add(code)
+        for child in tree.children.get(code, []):
+            cn = tree.nodes[child]
+            if cn.is_group:
+                stack.append(child)
+            elif not cn.invalid and child in scope:
+                return True
+    return False
+
 
 def collect_name_problems(tree, scope, root_codes):
     rows = []
@@ -130,6 +156,16 @@ def collect_name_problems(tree, scope, root_codes):
                 add(WARN, obj, "длинный путь папки", node, "", path,
                     f"путь вместе с корнем архива: {base} символов при пороге {MAX_FOLDER_PATH}; "
                     f"для имени файла остаётся {MAX_FILE_PATH - base - 1} символов")
+            # Недействительная группа, в которой остались действующие потомки (п.3.3 ТЗ).
+            # Сама группа в дереве, работает как обычно, но ситуация подсвечивается.
+            if node.invalid and _has_active_children(tree, node.code, scope):
+                add(WARN, obj, "недействительная группа с действующими изделиями", node, "", path,
+                    "группа помечена «Недействительна», но содержит действующие потомки; "
+                    "папка остаётся, файлы действующих изделий обрабатываются в ней")
+        elif parts == []:
+            # Изделие прямо в корне «Товары» (без подгруппы) — ожидаемый путь в корне архива (п.7.1 ТЗ).
+            add(WARN, obj, "изделие вне группы", node, "", path,
+                "изделие лежит прямо в «Товарах» без подгруппы; ожидаемый путь — корень архива")
 
     # Одинаковые и «неотличимые» названия папок у одного родителя
     for parent_code, children in tree.children.items():

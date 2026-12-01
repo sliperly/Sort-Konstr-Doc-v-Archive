@@ -17,6 +17,8 @@ from pathlib import Path
 
 import openpyxl
 
+from kd_common import ROOT_GROUP_CODE, ROOT_GROUP_NAME
+
 HEADER_NAME = "Номенклатура, Код"
 HEADER_GROUP = "Это группа"
 HEADER_CODE = "Код"
@@ -45,6 +47,7 @@ class Node:
     invalid: bool        # «Недействительна»
     no_price: bool       # «Не использовать в прайс-листах»
     row: int             # номер строки в Excel
+    parent_error: bool = False   # True: родителя не удалось извлечь (это НЕ корень)
 
 
 @dataclass
@@ -84,7 +87,17 @@ class Tree:
     # --- проверка целостности после чтения ---
     def finalize(self) -> None:
         for code, node in self.nodes.items():
+            if node.parent_error:
+                # родителя извлечь не удалось — это ОШИБКА, а не корневой элемент.
+                # Такой узел не встраивается ни в какую ветку и не считается корнем.
+                continue
             if node.parent is None:
+                continue
+            if node.parent == ROOT_GROUP_CODE:
+                # Виртуальный/действующий корень «Товары»: привязываем независимо от того,
+                # есть ли в выгрузке сама строка корня. Если строки корня нет — группа
+                # имплицитна, ошибки «родитель не найден» быть не должно.
+                self.children[ROOT_GROUP_CODE].append(code)
                 continue
             parent = self.nodes.get(node.parent)
             if parent is None:
@@ -96,6 +109,22 @@ class Tree:
             else:
                 self.children[node.parent].append(code)
         self._find_cycles()
+
+    def root_code(self) -> str:
+        """Код корневой группы «Товары»: есть запись с ним или виртуальный корень."""
+        return ROOT_GROUP_CODE
+
+    def uses_root_row(self) -> bool:
+        """True, если строка корня «Товары» реально есть в выгрузке."""
+        return ROOT_GROUP_CODE in self.nodes
+
+    def roots(self) -> list:
+        """Группы без родителя (без ошибочных parent_error)."""
+        return [n for n in self.nodes.values() if n.parent is None and not n.parent_error and n.is_group]
+
+    def orphan_items(self) -> list:
+        """Изделия без группы (без ошибочных parent_error)."""
+        return [n for n in self.nodes.values() if n.parent is None and not n.parent_error and not n.is_group]
 
     def _find_cycles(self) -> None:
         state: dict = {}   # 1 — в обходе, 2 — проверено
@@ -116,21 +145,25 @@ class Tree:
                 state[c] = 2
 
     # --- обход ---
-    def roots(self) -> list:
-        """Группы без родителя."""
-        return [n for n in self.nodes.values() if n.parent is None and n.is_group]
-
-    def orphan_items(self) -> list:
-        """Изделия без группы."""
-        return [n for n in self.nodes.values() if n.parent is None and not n.is_group]
-
     def walk(self, root_code: str):
         """
         Обходит поддерево корня сверху вниз и выдаёт (узел, путь), где путь — список названий
         групп ниже корня: для группы — включая её саму, для изделия — группа, в которой оно лежит.
+
+        root_code может быть виртуальным корнем (строки с ним в выгрузке нет): тогда сам корень
+        не выдаётся, обходятся только его дети из self.children.
         """
         seen = set()
-        stack = [(root_code, [])]
+        stack = []
+        if root_code in self.nodes:
+            # корень реально есть в выгрузке — обходим, как раньше
+            stack.append((root_code, []))
+        else:
+            # виртуальный корень «Товары»: сам не выдаётся, сразу обходим его детей.
+            # Путь группы = [её название], изделия под корнем = [] (корень архива).
+            for child in reversed(self.children.get(root_code, [])):
+                cn = self.nodes[child]
+                stack.append((child, [cn.name.strip()] if cn.is_group else []))
         while stack:
             code, parts = stack.pop()
             if code in seen:
@@ -174,11 +207,13 @@ def read_unf(path: Path) -> Tree:
             code = str(code_value).strip() if code_value is not None else ""
             raw_text = "" if raw is None else str(raw)
             match = NAME_PARENT_RE.match(raw_text)
+            parent_error = False
             if match:
                 name, parent = match.group("name"), match.group("parent")
             else:
                 name, parent = raw_text, None
-                tree.add_issue(WARN, "не выделен код родителя", code, row_no,
+                parent_error = True
+                tree.add_issue(ERR, "ошибка извлечения родителя", code, row_no,
                                f"в ячейке нет запятой перед кодом родителя: «{raw_text[:60]}»")
 
             if not code:
@@ -198,6 +233,7 @@ def read_unf(path: Path) -> Tree:
                 invalid=_yes(_cell(cells, cols.get(HEADER_INVALID))),
                 no_price=_yes(_cell(cells, cols.get(HEADER_NO_PRICE))),
                 row=row_no,
+                parent_error=parent_error,
             )
 
         if tree.header_row is None:
