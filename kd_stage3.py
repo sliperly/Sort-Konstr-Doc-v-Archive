@@ -182,6 +182,32 @@ def find_code_by_article(name: str, tree) -> str:
     return matches[0] if len(matches) == 1 else ""
 
 
+def retired_target(retired_root: Path, folder: str, filename: str, code: str = "") -> Path:
+    """
+    Целевой путь файла в «Исключённой номенклатуре».
+    Сохраняет относительный путь folder (ТЗ 6.6/10). Имя строится как:
+      НФ-код ГГГГ-ММ-ДД_ЧЧ-ММ-СС.расш  (+ `_NNN` перед расширением при коллизии).
+    Если код неизвестен — берётся исходное имя без кода, но с датой.
+    """
+    import datetime
+    import os
+    stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    ext = os.path.splitext(filename)[1]
+    if code:
+        base_name = f"{code} {stamp}"
+    else:
+        # без кода: исходное имя до расширения + дата
+        stem = os.path.splitext(filename)[0]
+        base_name = f"{stem} {stamp}"
+    target = retired_root / folder if folder else retired_root
+    candidate = target / f"{base_name}{ext}"
+    n = 1
+    while candidate.exists():
+        candidate = target / f"{base_name}_{n:03d}{ext}"
+        n += 1
+    return candidate
+
+
 def safe_move(src: Path, dst: Path):
     """
     Переносит файл src в dst БЕЗ перезаписи. Если dst существует — поднимает FileExistsError
@@ -258,8 +284,138 @@ def recover(db: Db) -> list:
     return stale
 
 
+def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
+    """
+    Читает отчёт этапа 2 (Excel) и формирует план операций БЕЗ применения.
+    Использует листы «Файлы» (перенос/переименование/в исключённую) и
+    «Дубли по коду» (дубли -> исключённая). Возвращает Plan.
+
+    archive_root — корень действующего архива («Готовая номенклатура»).
+    tree — дерево УНФ (объект Tree из kd_unf) для актуального имени/артикула по коду.
+    """
+    import os
+    import openpyxl
+
+    wb = openpyxl.load_workbook(report_path, read_only=True, data_only=True)
+    db = Db(Path(report_path).parent / "stage3_plan.db")
+    plan = Plan(db)
+    retired_root = archive_root.parent / "Исключенная номенклатура"
+
+    def node_name(code):
+        """Актуальное имя изделия из УНФ по коду, или None."""
+        if tree and code in tree.nodes:
+            n = tree.nodes[code]
+            return n.name.strip() if not n.is_group else None
+        return None
+
+    # --- Лист «Файлы» ---
+    if "Файлы" in wb.sheetnames:
+        ws = wb["Файлы"]
+        rows = list(ws.iter_rows(values_only=True))
+        header = rows[0]
+        col = {name: i for i, name in enumerate(header)}
+        def g(row, key):
+            i = col.get(key)
+            return row[i] if i is not None and i < len(row) else None
+        for row in rows[1:]:
+            if not row or not row[0]:
+                continue
+            kind = str(g(row, "Вид") or "")
+            fname = str(g(row, "Файл") or "")
+            folder = str(g(row, "Папка на диске") or "")
+            code = str(g(row, "Код") or "").strip()
+            expect = str(g(row, "Ожидаемая папка") or "").strip()
+            src = archive_root / folder / fname if folder else archive_root / fname
+            if src.name.startswith("_"):
+                continue
+            # признак вывода в исключённую (с сохранением структуры папок и датой, ТЗ 6.6/10)
+            if is_retired_name(fname):
+                dst = retired_target(retired_root, folder, fname, code)
+                plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
+                continue
+            # перенос «не на своём месте»
+            if kind == "файл не на своём месте" and code and expect:
+                dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
+                plan.add(OP_MOVE, str(src), str(dst), code=code)
+            # переименование по УНФ (имя меняется на актуальное из выгрузки)
+            elif kind and code and "формат" in kind:
+                name = node_name(code)
+                if name:
+                    ext = os.path.splitext(fname)[1]
+                    new_name = f"{code} {name}{ext}"
+                    dst = src.parent / new_name
+                    if dst != src:
+                        plan.add(OP_RENAME, str(src), str(dst), code=code)
+
+    # --- Лист «Дубли по коду» ---
+    if "Дубли по коду" in wb.sheetnames:
+        ws = wb["Дубли по коду"]
+        rows = list(ws.iter_rows(values_only=True))
+        header = rows[0]
+        col = {name: i for i, name in enumerate(header)}
+        def g(row, key):
+            i = col.get(key)
+            return row[i] if i is not None and i < len(row) else None
+        # группируем по коду
+        groups = {}
+        for row in rows[1:]:
+            if not row or not row[0]:
+                continue
+            code = str(g(row, "Код") or "").strip()
+            fname = str(g(row, "Файл") or "")
+            folder = str(g(row, "Папка на диске") or "")
+            modified = str(g(row, "Изменён") or "")
+            content = str(g(row, "Содержимое") or "")
+            groups.setdefault(code, []).append((folder, fname, modified, content))
+        for code, items in groups.items():
+            if len(items) < 2:
+                continue
+            # молодой = самый поздний по дате; все остальные -> исключённая
+            def keyf(it):
+                s = it[2].strip()
+                try:
+                    import datetime
+                    return datetime.datetime.strptime(s, "%Y-%m-%d %H:%M")
+                except Exception:
+                    return datetime.datetime.min
+            items_sorted = sorted(items, key=keyf, reverse=True)
+            for folder, fname, _mod, _c in items_sorted[1:]:
+                src = archive_root / folder / fname if folder else archive_root / fname
+                # сохраняем структуру папок + дата/время в имени (ТЗ 6.6/10)
+                dst = retired_target(retired_root, folder, fname, code)
+                plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
+
+    wb.close()
+    return plan
+
+
 if __name__ == "__main__":
     import sys
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Этап 3: применение изменений к архиву КД")
+    parser.add_argument("--plan", action="store_true",
+                        help="прочитать отчёт этапа 2 и сформировать план (без применения)")
+    parser.add_argument("--report", type=Path, help="путь к отчёту этапа 2 (archive_state_*.xlsx)")
+    parser.add_argument("--root", type=Path, help="корень действующего архива")
+    parser.add_argument("--unf", type=Path, help="путь к выгрузке УНФ (Структура.xlsx)")
+    parser.add_argument("--apply", action="store_true", help="применить план")
+    args = parser.parse_args()
+
+    if args.plan:
+        if not args.report or not args.root:
+            print("Укажите --report и --root для формирования плана.")
+            sys.exit(1)
+        tree = None
+        if args.unf:
+            from kd_unf import read_unf
+            tree = read_unf(args.unf)
+        plan = build_plan_from_report(args.report, Path(args.root), tree)
+        print(f"Сформирован план: {len(plan)} операций.")
+        for it in plan.items:
+            print("  ", it[0], "|", it[1], "->", it[2], (f"| {it[3]}" if it[3] else ""))
+        print("План НЕ применялся (для применения нужен --apply и пароль).")
+        sys.exit(0)
 
     # Пароль-дата при ручном запуске этапа 3 (меняет диск). Проверка.
     import datetime
@@ -268,4 +424,4 @@ if __name__ == "__main__":
     if pwd != today:
         print("Пароль неверен. Работают только автотесты и справка.")
         sys.exit(1)
-    print("Этап 3: реализация — каркас. Полный функционал подключается по шагам.")
+    print("Этап 3: каркас. Для формирования плана запустите с --plan.")
