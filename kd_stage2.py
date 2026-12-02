@@ -177,7 +177,7 @@ def main(argv=None) -> int:
     if not args.folders_only:
         log("Проверяю файлы (для файлов без кода ищу подходящие позиции)")
         findings, file_stats, by_code = classify_files(scan.files, tree, scope, root_codes, exp,
-                                                       folder_info, NameSuggester(scope))
+                                                       folder_info, NameSuggester(scope), root=args.root)
     dup_rows = duplicate_rows(by_code, scope, args.root, args.hash) if by_code else []
 
     # --- Листы отчёта ---
@@ -194,6 +194,23 @@ def main(argv=None) -> int:
 
     missing_rows = sorted(([ "/".join(g.parts), g.direct, g.total, g.code] for g in missing),
                           key=lambda r: r[0].casefold())
+
+    # Лист «Предложения по папкам» (ТЗ 9.2): папки диска, которым программа предлагает
+    # соответствие группе УНФ. Колонку «Код группы» заполняет пользователь для подтверждения;
+    # подтверждение импортируется в SQLite на этапе 3.
+    proposal_rows = []
+    for path in sorted(folder_info, key=str.casefold):
+        i = folder_info[path]
+        if not i.suggestion:
+            continue
+        certainty = ""
+        if len(i.codes) == 1:
+            certainty = "высокая" if i.level == 0 else ("средняя" if i.level == 1 else "низкая")
+        proposed_group = "/".join(exp.groups[i.codes[0]].parts) if len(i.codes) == 1 else ""
+        proposed_code = i.codes[0] if len(i.codes) == 1 else ""
+        proposal_rows.append([path, proposed_group, proposed_code, certainty,
+                              i.suggestion, ""])   # колонка "Код группы (подтвердить)"
+    proposal_rows.sort(key=lambda r: (r[3], r[0].casefold()))
 
     file_rows = []
     for fd in findings:
@@ -224,12 +241,13 @@ def main(argv=None) -> int:
     lines += [
         ("r", "Групп УНФ, у которых на диске несколько папок", len(collisions)),
         ("r", "Групп с действующими изделиями, у которых папки на диске ещё нет", len(missing)),
+        ("r", "Папок с предложением соответствия (лист «Предложения по папкам»)", len(proposal_rows)),
     ]
     if not args.folders_only:
         lines.append(("h", "Файлы", ""))
         for key in ("файлов", "на своём месте", "не на своём месте", "без кода", "несколько кодов",
                     "код не найден в УНФ", "код группы", "вне области: недействительно",
-                    "вне области: не «Товары»", "имя не по формату"):
+                    "вне области: не «Товары»", "имя не по формату", "не архив", "полный путь слишком длинный"):
             lines.append(("r", key, file_stats[key]))
         lines.append(("r", "Кодов, встречающихся в нескольких файлах", len({r[1] for r in dup_rows})))
     lines += [
@@ -239,6 +257,7 @@ def main(argv=None) -> int:
         ("r", "Файлы", "что не так с файлами; «вне области работы» и «формат имени» — справочные"),
         ("r", "Дубли по коду", "один код в нескольких файлах"),
         ("r", "По веткам", "обзор по верхним папкам архива"),
+        ("r", "Предложения по папкам", "папки, которым программа предлагает группу УНФ; подтвердите колонку «Код группы»"),
         ("r", "Важно", "отчёт ничего не меняет; исправления будут на следующих этапах"),
     ]
 
@@ -250,6 +269,10 @@ def main(argv=None) -> int:
                 folder_rows, [14, 70, 8, 40, 60, 14, 10, 10, 70, 60], severity_col=0)
     write_table(wb, "Нет на диске", ["Группа в структуре", "Изделий прямо", "Изделий всего", "Код группы"],
                 missing_rows, [90, 12, 12, 14])
+    write_table(wb, "Предложения по папкам",
+                ["Путь на диске", "Предлагаемая группа", "Код группы", "Уверенность", "Основание",
+                 "Код группы (подтвердить)"],
+                proposal_rows, [70, 60, 14, 12, 70, 14])
     if not args.folders_only:
         write_table(wb, "Файлы",
                     ["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код", "Ожидаемая папка",
@@ -274,7 +297,7 @@ def main(argv=None) -> int:
     if not args.folders_only:
         log("Файлы: " + "; ".join(f"{k}: {file_stats[k]}" for k in
                                    ("на своём месте", "не на своём месте", "без кода", "несколько кодов",
-                                    "код не найден в УНФ") if file_stats[k]))
+                                    "код не найден в УНФ", "не архив") if file_stats[k]))
     log(f"Отчёт: {out_path}")
     log(f"Готово за {round(time.monotonic() - start, 1)} сек.")
     return 0

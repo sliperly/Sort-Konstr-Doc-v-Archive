@@ -20,13 +20,16 @@ from dataclasses import dataclass, field
 
 from kd_names import diff_chars, has_unsafe_chars, loose_key, visual_key, win_key
 from kd_unf import ERR, INFO, WARN
+from kd_common import MAX_FILE_PATH
 
 ROOT = ""   # условный «родитель» верхних групп: сам корень архива
 ROOT_LABEL = "(корень архива)"
 
 # Код в имени файла. Допускается латинская H вместо кириллической Н: такой код находится,
-# но помечается как ошибка набора.
-CODE_IN_NAME = re.compile(r"[НH][ФΦ]-(\d{8})(?!\d)")
+# но помечается как ошибка набора с предложением исправления на Н.
+# Граница слева: перед кодом не должно быть буквы или цифры (иначе «УУНФ-…», «XНФ-…» и т.п.).
+# Скобка, пробел, подчёркивание перед НФ — допустимы (например, «(НФ-00036297)»).
+CODE_IN_NAME = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])[НH][ФΦ]-(\d{8})(?!\d)")
 
 FOLDER_SUGGEST_CUTOFF = 0.75     # похожесть имён папок для подсказки «опечатка?»
 FILE_SUGGEST_MIN_RATIO = 0.5     # минимальная похожесть названия для подсказки по файлу без кода
@@ -292,28 +295,52 @@ def _path_of(parts) -> str:
     return "/".join(parts) if parts else ROOT_LABEL
 
 
-def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=None):
+def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=None, root=None):
     """
     Проверяет каждый файл. Возвращает (находки, статистика, {код: [файлы]}).
-    Изделие определяется только по коду НФ.
+    Изделие определяется только по коду НФ. root — корень архива (str/Path), нужен для
+    оценки длины полного пути файла.
     """
     findings: list = []
     stats = Counter()
     by_code = defaultdict(list)
+    root_len = len(str(root)) if root else 0
 
     for f in files:
         stats["файлов"] += 1
+        # Не-архивный файл (не .rar/.zip/.7z): в архиве такого быть не должно.
+        # Показываем в отчёте; на этапе 3 он не переносится как архив и не считается
+        # вторым действующим архивом изделия (ТЗ 6.1).
+        if getattr(f, "is_archive", True) is False:
+            stats["не архив"] += 1
+            findings.append(FileFinding(
+                "не архивное расширение", WARN, f, (), "",
+                (folder_info.get(f.folder).status if f.folder and folder_info.get(f.folder) else ""),
+                f"файл не является архивом (.rar/.zip/.7z); в архиве КД таких файлов быть не должно",
+                "проверить файл вручную (не переносится как архив)"))
         found = find_codes(f.name)
         finfo = folder_info.get(f.folder) if f.folder else None
         folder_status = finfo.status if finfo else ("корень архива" if not f.folder else "")
+
+        # Длина полного пути файла (корень + подпапка + имя). Предел 255 (ТЗ 4.4).
+        full_len = root_len
+        if full_len:
+            if f.folder:
+                full_len += 1 + len(f.folder)
+            full_len += 1 + len(f.name)
+            if full_len > MAX_FILE_PATH:
+                findings.append(FileFinding(
+                    "полный путь слишком длинный", WARN, f, (), "", folder_status,
+                    f"полный путь файла {full_len} символов при пределе {MAX_FILE_PATH}; "
+                    f"такой файл нельзя открыть из Проводника", "сократить длину пути (имя или папку)"))
 
         for canonical, raw in found:
             by_code[canonical].append(f)
             if raw != canonical:
                 findings.append(FileFinding(
-                    "код набран латинской буквой", WARN, f, (canonical,), "", folder_status,
+                    "код набран латинской буквой H", ERR, f, (canonical,), "", folder_status,
                     f"в имени «{raw}», нужно «{canonical}»; отличия: " + diff_chars(raw, canonical),
-                    f.name.replace(raw, canonical)))
+                    f"исправить имя на «{f.name.replace(raw, canonical)}»"))
 
         # --- нет кода ---
         if not found:

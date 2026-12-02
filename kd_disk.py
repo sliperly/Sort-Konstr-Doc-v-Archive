@@ -1,6 +1,4 @@
-"""
-Обход архива на диске. Только чтение: ничего не создаёт, не переносит и не удаляет.
-"""
+"""Обход архива на диске. Только чтение: ничего не создаёт, не переносит и не удаляет."""
 
 import os
 import platform
@@ -9,6 +7,10 @@ from pathlib import Path
 
 from kd_common import EXCLUDE_DIRS, IGNORE_NAMES
 
+# Расширения, которые приложение считает архивом КД (ТЗ 6.1). Всё прочее — не архив
+# и на этапе 3 не переносится как архив, а показывается в отчёте как «лишнее».
+ARCHIVE_EXTS = {".rar", ".zip", ".7z"}
+
 
 @dataclass
 class DiskFile:
@@ -16,6 +18,7 @@ class DiskFile:
     folder: str      # относительно корня архива, "" — сам корень, разделитель "/"
     size: int
     mtime: float
+    is_archive: bool = None   # True — .rar/.zip/.7z, False — прочее расширение
 
 
 @dataclass
@@ -70,5 +73,7 @@ def scan_archive(root: Path) -> ScanResult:
                 size, mtime = st.st_size, st.st_mtime
             except OSError:
                 size, mtime = 0, 0.0
-            result.files.append(DiskFile(name=name, folder=folder, size=size, mtime=mtime))
+            ext = os.path.splitext(name)[1].lower()
+            result.files.append(DiskFile(name=name, folder=folder, size=size, mtime=mtime,
+                                         is_archive=ext in ARCHIVE_EXTS))
     return result

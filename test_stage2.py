@@ -95,6 +95,12 @@ class ScanTests(Base):
     def test_empty_folders_are_listed(self):
         self.assertIn("Архив", self.scan.folders)
 
+    def test_archive_ext_marking(self):
+        # В тестовом архиве почти всё .7z/.rar — это архивы; отметка is_archive=True для них.
+        for f in self.scan.files:
+            self.assertTrue(f.is_archive, f"ожидался архив: {f.name}")
+        # файл «Просто файл.rar» — архив, а не-архивов в базовом наборе нет
+
 
 class FolderTests(Base):
     def test_statuses(self):
@@ -170,7 +176,7 @@ class FileTests(Base):
     def test_unknown_code_two_codes_and_latin_h(self):
         self.assertIn("код не найден в УНФ", self.kinds_for("НФ-00000999 неизвестный.7z"))
         self.assertIn("несколько разных кодов", self.kinds_for("НФ-00000100 и НФ-00000101.7z"))
-        self.assertIn("код набран латинской буквой", self.kinds_for("HФ-00000105 Стол на кухню 1100х705х850.7z"))
+        self.assertIn("код набран латинской буквой H", self.kinds_for("HФ-00000105 Стол на кухню 1100х705х850.7z"))
 
     def test_out_of_scope_files(self):
         self.assertIn("вне области работы: изделие недействительно", self.kinds_for("НФ-00000102 Стол тёмный.7z"))
@@ -189,6 +195,39 @@ class FileTests(Base):
         self.assertEqual(find_codes("a НФ-00001234 b НФ-00001234")[0][0], "НФ-00001234")
         self.assertEqual(len(find_codes("НФ-000012345")), 0)       # 9 цифр — не код
         self.assertEqual(find_codes("HФ-00001234")[0], ("НФ-00001234", "HФ-00001234"))
+        # границы слева: УУНФ не распознаётся, скобка — распознаётся
+        self.assertEqual(len(find_codes("УУНФ-00001234")), 0)
+
+    def test_non_archive_and_long_path(self):
+        # Отдельный временный архив с не-архивным файлом и слишком длинным путём.
+        from kd_disk import scan_archive
+        from kd_unf import read_unf as _r
+        from kd_stage1 import build_scope as _s, group_metrics as _g
+        from kd_names import visual_key
+        root = build_archive()
+        # не-архивный файл
+        (root / "Лишняя папка" / "note.pdf").write_text("p")
+        # файл с длинным путём
+        deep = root / "Столы" / "Со светом"
+        deep.mkdir(parents=True, exist_ok=True)
+        long_name = "НФ-00000105 " + "д" * 240 + ".7z"
+        (deep / long_name).write_text("x")
+        scan = scan_archive(root)
+        # не-архив помечен
+        pdf = [f for f in scan.files if f.name == "note.pdf"][0]
+        self.assertFalse(pdf.is_archive)
+        # длинный путь детектируется через classify_files
+        tree = _r(make_report(UNF))
+        rc, scope = _s(tree)
+        mm = _g(tree, scope)
+        exp = build_expected(tree, scope, rc, mm)
+        info, _c, _miss = analyze_folders(scan.folders, scan.files, exp)
+        findings, _stats, _by = classify_files(scan.files, tree, scope, rc, exp, info, NameSuggester(scope), root=root)
+        kinds = {fn.kind for fn in findings}
+        self.assertIn("не архивное расширение", kinds)
+        self.assertIn("полный путь слишком длинный", kinds)
+        self.assertEqual(len(find_codes("XНФ-00001234")), 0)      # буква перед НФ
+        self.assertEqual(find_codes("(НФ-00001234) Стол")[0][0], "НФ-00001234")
 
 
 if __name__ == "__main__":
