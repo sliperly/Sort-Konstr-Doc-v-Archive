@@ -284,6 +284,18 @@ def recover(db: Db) -> list:
     return stale
 
 
+def group_path(tree, code: str) -> str:
+    """Относительный путь группы в структуре УНФ по коду (последовательность названий от корня)."""
+    if not tree or code not in tree.nodes:
+        return ""
+    parts = []
+    cur = tree.nodes[code]
+    while cur is not None and cur.parent:
+        parts.append(cur.name.strip())
+        cur = tree.nodes.get(cur.parent)
+    return "/".join(reversed(parts))
+
+
 def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
     """
     Читает отчёт этапа 2 (Excel) и формирует план операций БЕЗ применения.
@@ -384,6 +396,34 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                 # сохраняем структуру папок + дата/время в имени (ТЗ 6.6/10)
                 dst = retired_target(retired_root, folder, fname, code)
                 plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
+
+    # --- Лист «Предложения по папкам» ---
+    # Переименование/перемещение папок по подтверждённым соответствиям (ТЗ 9.2).
+    if "Предложения по папкам" in wb.sheetnames:
+        ws = wb["Предложения по папкам"]
+        rows = list(ws.iter_rows(values_only=True))
+        header = rows[0]
+        col = {name: i for i, name in enumerate(header)}
+        def g(row, key):
+            i = col.get(key)
+            return row[i] if i is not None and i < len(row) else None
+        for row in rows[1:]:
+            if not row or not row[0]:
+                continue
+            disk_path = str(g(row, "Путь на диске") or "")
+            # подтверждённый код — из колонки «Код группы (подтвердить)», иначе из «Код группы»
+            confirmed = str(g(row, "Код группы (подтвердить)") or "").strip()
+            proposed = str(g(row, "Код группы") or "").strip()
+            folder_code = confirmed or proposed
+            if not folder_code or not disk_path:
+                continue
+            new_rel = group_path(tree, folder_code)
+            if not new_rel:
+                continue
+            src = archive_root / disk_path
+            dst = archive_root / new_rel
+            if dst != src:
+                plan.add(OP_FOLDER_RENAME, str(src), str(dst), code=folder_code)
 
     wb.close()
     return plan
