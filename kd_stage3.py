@@ -227,31 +227,86 @@ def safe_move(src: Path, dst: Path):
     shutil.move(str(src), str(dst))
 
 
-def apply_plan(db: Db, plan: Plan, confirm: bool = False) -> dict:
+def _file_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = None) -> dict:
     """
     Выполняет план операций.
       plan.build_sqlite() сохраняет всё со статусом 'planned'.
       Если confirm=False — возвращает статистику и НИЧЕГО не делает.
       Если confirm=True — перед каждой операцией запись 'started', после — 'done'/'error'.
-    Возвращает {"planned": n, "done": n, "errors": n}.
+    Правило при переносе в папку, где уже есть файл (по коду/имени) — сравнение по дате модификации:
+      - переносимый НОВЕЕ цели: старый в «Исключённую», переносимый на место;
+      - переносимый СТАРШЕ или равен цели: переносимый в «Исключённую» (цель остаётся);
+      - равные даты: в error/conflict (не переносим, решает пользователь).
+    retired_root — корень «Исключённой номенклатуры» (нужен для переноса старых версий).
+    Возвращает {"planned": n, "done": n, "errors": n, "conflicts": n, "to_retired": n}.
     """
-    stats = {"planned": len(plan), "done": 0, "errors": 0}
+    stats = {"planned": len(plan), "done": 0, "errors": 0, "conflicts": 0, "to_retired": 0}
+
+    # Порядок применения: сначала переносы, потом исключения, потом переименования папок,
+    # чтобы переносимый файл не натыкался на ещё не убранный дубль.
+    order = {OP_MOVE: 0, OP_RENAME: 0, OP_TO_RETIRED: 1, OP_FOLDER_RENAME: 2}
+    items = sorted(plan.items, key=lambda it: order.get(it[0], 3))
+
     if not confirm:
         return stats
 
-    for it in plan.items:
+    for it in items:
         op_type, src, dst, code, size, sha = it
         op_id = db.add_operation(op_type, src, dst, code, size, sha)
         db.mark_started(op_id)
         try:
-            if op_type == OP_MOVE or op_type == OP_TO_RETIRED:
-                safe_move(src, dst)
+            # --- Перенос с возможной заменой по дате ---
+            if op_type == OP_MOVE:
+                dst_p = Path(dst)
+                if dst_p.exists():
+                    src_mt, dst_mt = _file_mtime(Path(src)), _file_mtime(dst_p)
+                    if abs(src_mt - dst_mt) < 1:
+                        # равные даты (секунды) — не решаем: конфликт
+                        db.mark_error(op_id, "конфликт: равная дата, перенос невозможен без решения")
+                        stats["conflicts"] += 1
+                        stats["errors"] += 1
+                        continue
+                    if src_mt > dst_mt:
+                        # переносимый новее: старый в исключённую, затем на место
+                        if retired_root:
+                            old_dst = retired_target(retired_root, dst_p.parent.name, dst_p.name, code)
+                            safe_move(dst_p, old_dst)
+                            stats["to_retired"] += 1
+                        safe_move(Path(src), dst_p)
+                        db.mark_done(op_id, "ok (замена: старая версия в исключённую)")
+                        stats["done"] += 1
+                    else:
+                        # переносимый старше: его в исключённую, цель оставить
+                        if retired_root:
+                            redir = retired_target(retired_root, Path(src).parent.name, Path(src).name, code)
+                            safe_move(Path(src), redir)
+                            stats["to_retired"] += 1
+                        db.mark_done(op_id, "переносимый старше: отправлен в исключённую")
+                        stats["done"] += 1
+                    continue
+                # цели нет — обычный перенос
+                safe_move(Path(src), dst_p)
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
+            elif op_type == OP_TO_RETIRED:
+                safe_move(Path(src), Path(dst))
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
             elif op_type == OP_FOLDER_RENAME:
                 Path(src).rename(Path(dst))
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
             else:  # OP_RENAME — переименование файла
-                safe_move(src, dst)
-            db.mark_done(op_id, "ok")
-            stats["done"] += 1
+                safe_move(Path(src), Path(dst))
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
         except Exception as e:  # noqa: BLE001 — ошибка одной операции не валит план
             db.mark_error(op_id, str(e))
             stats["errors"] += 1

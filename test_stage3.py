@@ -70,7 +70,7 @@ class PlanTests(unittest.TestCase):
         plan = Plan(db)
         plan.add(OP_MOVE, str(d / "a.7z"), str(d / "b.7z"), code="НФ-1")
         res = apply_plan(db, plan, confirm=False)
-        self.assertEqual(res, {"planned": 1, "done": 0, "errors": 0})
+        self.assertEqual(res, {"planned": 1, "done": 0, "errors": 0, "conflicts": 0, "to_retired": 0})
         # ничего не перемещено
         self.assertFalse((d / "b.7z").exists())
 
@@ -96,6 +96,7 @@ class PlanTests(unittest.TestCase):
         plan.add(OP_MOVE, str(src), str(dst), code="НФ-1")
         res = apply_plan(db, plan, confirm=True)
         self.assertEqual(res["errors"], 1)
+        self.assertEqual(res["conflicts"], 1)
         self.assertTrue(src.exists())   # источник не тронут
         self.assertEqual(dst.read_text(), "y")  # цель не перезаписана
 
