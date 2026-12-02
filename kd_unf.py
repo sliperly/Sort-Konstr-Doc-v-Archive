@@ -24,6 +24,7 @@ HEADER_GROUP = "Это группа"
 HEADER_CODE = "Код"
 HEADER_INVALID = "Недействительна"
 HEADER_NO_PRICE = "Не использовать в прайс-листах"
+HEADER_ARTICLE = "Артикул"
 
 CODE_RE = re.compile(r"^НФ-\d{8}$")
 # «Название, КодРодителя»; у корневых записей после запятой пусто. Название может
@@ -48,6 +49,7 @@ class Node:
     no_price: bool       # «Не использовать в прайс-листах»
     row: int             # номер строки в Excel
     parent_error: bool = False   # True: родителя не удалось извлечь (это НЕ корень)
+    article: str = None  # «Артикул» (чертёжное обозначение) из выгрузки, если есть
 
 
 @dataclass
@@ -234,6 +236,8 @@ def read_unf(path: Path) -> Tree:
                 no_price=_yes(_cell(cells, cols.get(HEADER_NO_PRICE))),
                 row=row_no,
                 parent_error=parent_error,
+                article=(str(_cell(cells, cols.get(HEADER_ARTICLE))).strip()
+                         if _cell(cells, cols.get(HEADER_ARTICLE)) is not None else None),
             )
 
         if tree.header_row is None:
