@@ -27,6 +27,9 @@ from pathlib import Path
 # Кириллическая Х и латинская X, любой регистр, в любых сочетаниях с `!` перед основным текстом.
 RETIRED_PREFIX_RE = r"[!XxХх]+"
 
+# Сегмент папки, который НЕ является целевой папкой УНФ. Перенос в неё не формируется.
+DUP_FOLDER_SEGMENT = "дубли"
+
 # Операции плана
 OP_MOVE = "перенос"
 OP_RENAME = "переименование"
@@ -257,6 +260,10 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
     if not confirm:
         return stats
 
+    # Реестр выполненных переносов: имя файла -> актуальный путь. Нужен для OP_TO_RETIRED,
+    # когда дубль уже перенесён в этот же прогон и исключать надо по новому пути.
+    moved_files = {}
+
     for it in items:
         op_type, src, dst, code, size, sha = it
         op_id = db.add_operation(op_type, src, dst, code, size, sha)
@@ -280,6 +287,7 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
                             safe_move(dst_p, old_dst)
                             stats["to_retired"] += 1
                         safe_move(Path(src), dst_p)
+                        moved_files[Path(src).name] = str(dst_p)
                         db.mark_done(op_id, "ok (замена: старая версия в исключённую)")
                         stats["done"] += 1
                     else:
@@ -293,13 +301,23 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
                     continue
                 # цели нет — обычный перенос
                 safe_move(Path(src), dst_p)
+                moved_files[Path(src).name] = str(dst_p)
                 db.mark_done(op_id, "ok")
                 stats["done"] += 1
             elif op_type == OP_TO_RETIRED:
-                safe_move(Path(src), Path(dst))
+                src_p = Path(src)
+                # если источник уже сдвинут переносом в этом прогоне — ищем актуальный путь
+                if not src_p.exists() and src_p.name in moved_files:
+                    src_p = Path(moved_files[src_p.name])
+                safe_move(src_p, Path(dst))
+                # файл покинул действующий архив — удаляем запись о его переносе из реестра
+                moved_files.pop(src_p.name, None)
                 db.mark_done(op_id, "ok")
                 stats["done"] += 1
             elif op_type == OP_FOLDER_RENAME:
+                # защита от коллизии/слияния: не переименовываем, если цель уже существует
+                if Path(dst).exists():
+                    raise FileExistsError(f"цель уже существует — не переименовываю: {dst}")
                 Path(src).rename(Path(dst))
                 db.mark_done(op_id, "ok")
                 stats["done"] += 1
@@ -351,6 +369,18 @@ def group_path(tree, code: str) -> str:
     return "/".join(reversed(parts))
 
 
+def _count_codes(name: str) -> int:
+    """Сколько различных кодов НФ-XXXXXXXX в имени файла."""
+    import re
+    return len(set(re.findall(r"НФ-\d{8}", name)))
+
+
+def _is_dup_folder(expect: str) -> bool:
+    """True, если ожидаемая папка содержит сегмент «дубли» (не целевая папка УНФ)."""
+    return any(seg.lower() == DUP_FOLDER_SEGMENT for seg in expect.split("/")) or \
+           expect.lower().endswith(DUP_FOLDER_SEGMENT)
+
+
 def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
     """
     Читает отчёт этапа 2 (Excel) и формирует план операций БЕЗ применения.
@@ -395,13 +425,15 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             src = archive_root / folder / fname if folder else archive_root / fname
             if src.name.startswith("_"):
                 continue
-            # признак вывода в исключённую (с сохранением структуры папок и датой, ТЗ 6.6/10)
-            if is_retired_name(fname):
+            # признак вывода в исключённую (с сохранением структуры папок и датой, ТЗ 6.6/10);
+            # файлы с несколькими кодами не трогаем (неоднозначность -> на ручное решение)
+            if is_retired_name(fname) and _count_codes(fname) <= 1:
                 dst = retired_target(retired_root, folder, fname, code)
                 plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
                 continue
-            # перенос «не на своём месте»
-            if kind == "файл не на своём месте" and code and expect:
+            # перенос «не на своём месте» (не в «дубли» и не для нескольких кодов)
+            if kind == "файл не на своём месте" and code and expect \
+                    and not _is_dup_folder(expect) and _count_codes(fname) <= 1:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
                 plan.add(OP_MOVE, str(src), str(dst), code=code)
             # переименование по УНФ (имя меняется на актуальное из выгрузки)
@@ -447,6 +479,9 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                     return datetime.datetime.min
             items_sorted = sorted(items, key=keyf, reverse=True)
             for folder, fname, _mod, _c in items_sorted[1:]:
+                # файлы с несколькими кодами в исключённую автоматически не уходят
+                if _count_codes(fname) > 1:
+                    continue
                 src = archive_root / folder / fname if folder else archive_root / fname
                 # сохраняем структуру папок + дата/время в имени (ТЗ 6.6/10)
                 dst = retired_target(retired_root, folder, fname, code)
@@ -512,11 +547,34 @@ if __name__ == "__main__":
         print("План НЕ применялся (для применения нужен --apply и пароль).")
         sys.exit(0)
 
-    # Пароль-дата при ручном запуске этапа 3 (меняет диск). Проверка.
+    # --- Применение плана (--apply). Меняет диск: требуется пароль-дата. ---
     import datetime
     today = datetime.date.today().strftime("%Y%m%d")
     pwd = input(f"Введите пароль (дата ГГГГММДД, сегодня {today}): ").strip()
     if pwd != today:
         print("Пароль неверен. Работают только автотесты и справка.")
         sys.exit(1)
-    print("Этап 3: каркас. Для формирования плана запустите с --plan.")
+    if not args.report or not args.root:
+        print("Укажите --report и --root для применения плана.")
+        sys.exit(1)
+    tree = None
+    if args.unf:
+        from kd_unf import read_unf
+        tree = read_unf(args.unf)
+    root = Path(args.root)
+    retired_root = root.parent / "Исключенная номенклатура"
+    db = Db(Path(args.report).parent / "stage3_plan.db")
+    plan = build_plan_from_report(args.report, root, tree)
+    print(f"План для применения: {len(plan)} операций.")
+    print(f"Корень исключённой: {retired_root}")
+    stats = apply_plan(db, plan, confirm=True, retired_root=retired_root)
+    print("Готово.")
+    print(f"  спланировано: {stats['planned']}")
+    print(f"  выполнено:   {stats['done']}")
+    print(f"  ошибок:      {stats['errors']}")
+    print(f"  конфликтов:  {stats['conflicts']}")
+    print(f"  в исключённую: {stats['to_retired']}")
+    if stats["errors"]:
+        print("Есть ошибки/конфликты — см. журнал stage3_plan.db (листы или recover).")
+        sys.exit(2)
+    sys.exit(0)
