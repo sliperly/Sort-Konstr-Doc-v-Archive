@@ -216,6 +216,33 @@ class BuildPlanTests(unittest.TestCase):
         self.assertEqual(Path(renames[0][1]).name, "Вешалка 3 крючка (НФ-00029725).rar")
         self.assertEqual(Path(renames[0][2]).name, "НФ-00029725 Вешалка 3 крючка.rar")
 
+    def test_rename_name_differs_from_unf(self):
+        """Файл с видом «название в имени файла отличается от УНФ» (код есть, старое название)
+        должен переименоваться на месте в актуальное имя из УНФ."""
+        d = Path(tempfile.mkdtemp())
+        group_dir = d / "Столы"
+        group_dir.mkdir(parents=True)
+        src = group_dir / "НФ-00029725 Вешалка старая.rar"
+        src.write_bytes(b"x")
+        p = d / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Файлы"
+        ws.append(["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код",
+                   "Ожидаемая папка", "Подробности", "Рекомендация", "Размер КБ", "Изменён"])
+        ws.append(["инфо", "название в имени файла отличается от УНФ",
+                   "НФ-00029725 Вешалка старая.rar",
+                   "Столы", "совпадает", "НФ-00029725", "Столы",
+                   "формат имени: «НФ-XXXXXXXX Название из УНФ»",
+                   "НФ-00029725 Вешалка 3 крючка.rar", 1, "2026-01-01 10:00"])
+        wb.save(p)
+        db = Db(d / "log.db")
+        plan = build_plan_from_report(str(p), Path(d), self._stub_tree())
+        renames = [it for it in plan.items if it[0] == OP_RENAME]
+        self.assertEqual(len(renames), 1, f"ожидали 1 переименование, получили {len(renames)}: {plan.items}{plan.skipped}")
+        self.assertEqual(Path(renames[0][1]).name, "НФ-00029725 Вешалка старая.rar")
+        self.assertEqual(Path(renames[0][2]).name, "НФ-00029725 Вешалка 3 крючка.rar")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
