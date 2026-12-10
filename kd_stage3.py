@@ -23,6 +23,8 @@
 import sqlite3
 from pathlib import Path
 
+from kd_common import MAX_FILE_PATH
+
 # Признак вывода из обращения: имя начинается с одного или нескольких `!` и/или `X`/`x`.
 # Кириллическая Х и латинская X, любой регистр, в любых сочетаниях с `!` перед основным текстом.
 RETIRED_PREFIX_RE = r"[!XxХх]+"
@@ -430,6 +432,52 @@ def _count_codes(name: str) -> int:
     return len(set(re.findall(r"НФ-\d{8}", name)))
 
 
+def _shorten_name(name: str, root: Path, folder: str, limit: int = MAX_FILE_PATH) -> str:
+    """Отрезает хвост имени файла (stem), чтобы полный путь не превышал limit.
+
+    Путь = root + folder + имя. Папка фиксирована (соответствует структуре УНФ),
+    поэтому сокращается только имя: сохраняются начало имени (в т.ч. код НФ) и
+    расширение, а лишний хвост перед точкой расширения отрезается. Символы в
+    середине имени не трогаются. Возвращает новое имя файла.
+    """
+    import os
+    root_s = str(root)
+    folder_s = folder or ""
+    base_len = len(root_s) + (1 + len(folder_s) if folder_s else 0) + 1
+    stem, ext = _split_ext_of_tail(name)
+    max_stem = limit - base_len - len(ext)
+    if max_stem <= 0 or len(stem) <= max_stem:
+        return name
+    # отрезаем хвост по последнему пробелу внутри допустимой длины, чтобы не
+    # рвать слово и не «приклеивать» код к следующему фрагменту имени
+    cap = stem[:max_stem]
+    cut = cap.rfind(" ")
+    if cut <= 0:
+        cut = max_stem
+    return cap[:cut].rstrip() + ext
+
+
+def _full_path_len(root: Path, folder: str, name: str) -> int:
+    """Длина полного пути root + folder + name (формула из kd_match)."""
+    root_s = str(root)
+    fl = len(folder) if folder else 0
+    return len(root_s) + (1 + fl if fl else 0) + (1 + len(name))
+
+
+def _split_ext_of_tail(name: str):
+    """Отделяет расширение от имени, считая расширением фрагмент после последней
+    точки только в том случае, если после неё нет пробела (т.е. настоящий конец
+    имени). Точки внутри названия/артикула (напр. «С430-0.8-БД» или «01.00.000»)
+    расширением не считаются."""
+    dot = name.rfind(".")
+    if dot == -1:
+        return name, ""
+    tail = name[dot + 1:]
+    if " " in tail:
+        return name, ""
+    return name[:dot], name[dot:]
+
+
 def _is_dup_folder(expect: str) -> bool:
     """True, если ожидаемая папка содержит сегмент «дубли» (не целевая папка УНФ)."""
     return any(seg.lower() == DUP_FOLDER_SEGMENT for seg in expect.split("/")) or \
@@ -493,6 +541,34 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                     and not _is_dup_folder(expect) and _count_codes(fname) <= 1:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
                 plan.add(OP_MOVE, str(src), str(dst), code=code)
+            # полный путь слишком длинный — сокращаем хвост имени (папка фиксирована),
+            # сохраняя код НФ и расширение, чтобы полный путь влез в предел (ТЗ 4.4).
+            elif kind == "полный путь слишком длинный":
+                # код в колонке может быть пустым (этап 2 не заполняет) — берём из имени файла
+                if not code:
+                    import re as _re
+                    _m = _re.search(r"НФ-\d{8}", fname)
+                    _code = _m.group(0) if _m else ""
+                else:
+                    _code = code
+                # Нет кода — неизвестно, какому изделию принадлежит файл и куда он должен
+                # лежать, значит определить целевое имя/папку нельзя. Сокращать «вслепую»
+                # нельзя (может испортить имя до ручного сопоставления) — оставляем на
+                # ручное решение (пользователь сам распознает код, потом будет сокращение).
+                if not _code:
+                    plan.skipped.append((kind, str(src),
+                        "нет кода НФ (в отчёте и имени) — файл ждёт ручного сопоставления с УНФ, "
+                        "сокращение отложено"))
+                    continue
+                # берем актуальное имя из УНФ по коду, иначе — исходное имя
+                base = node_name(_code) if _code else None
+                base_name = f"{_code} {base}" if (_code and base) else fname
+                new_name = _shorten_name(
+                    base_name if _split_ext_of_tail(base_name)[1] else base_name + _split_ext_of_tail(fname)[1],
+                    archive_root, folder)
+                dst = src.parent / new_name
+                if dst != src:
+                    plan.add(OP_RENAME, str(src), str(dst), code=_code)
             # переименование на месте по УНФ (имя меняется на «код название»).
             # Охватывает: файлы с «формат» в имени, распознанный внутри архива артикул,
             # «код не в начале имени файла» (код в конце/середине) и «название в имени

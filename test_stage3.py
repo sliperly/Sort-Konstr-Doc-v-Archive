@@ -243,6 +243,49 @@ class BuildPlanTests(unittest.TestCase):
         self.assertEqual(Path(renames[0][1]).name, "НФ-00029725 Вешалка старая.rar")
         self.assertEqual(Path(renames[0][2]).name, "НФ-00029725 Вешалка 3 крючка.rar")
 
+    def test_truncate_long_path_keeps_code(self):
+        """Для файла с видом «полный путь слишком длинный» имя сокращается по хвосту:
+        сохраняются код НФ и расширение, полный путь влезает в предел MAX_FILE_PATH."""
+        from kd_common import MAX_FILE_PATH
+        d = Path(tempfile.mkdtemp())
+        group_dir = Path(tempfile.mkdtemp())
+        folder_name = "Д" * 150
+        sub = group_dir / folder_name
+        sub.mkdir(parents=True)
+        # имя из УНФ длинное — чтобы и после переименования путь превышал лимит, и было что резать
+        long_unf_name = "Вешалка 3 крючка с очень длинным описанием изделия которое не помещается в полный путь Windows надо сократить"
+        src = sub / f"НФ-00029725 {long_unf_name}.rar"
+        src.write_bytes(b"x")
+        p = group_dir / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Файлы"
+        ws.append(["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код",
+                   "Ожидаемая папка", "Подробности", "Рекомендация", "Размер КБ", "Изменён"])
+        ws.append(["предупреждение", "полный путь слишком длинный",
+                   src.name, folder_name, "совпадает", "НФ-00029725", "",
+                   "полный путь файла длинный", "сократить имя", 1, "2026-01-01 10:00"])
+        wb.save(p)
+        db = Db(d / "log.db")
+        # дерево с длинным именем изделия
+        class N:
+            def __init__(s, code, name, parent=None, is_group=True):
+                s.code = code; s.name = name; s.parent = parent; s.is_group = is_group
+        r = N("root", "Root"); it = N("НФ-00029725", long_unf_name, "root", False)
+        class Tree: pass
+        tree = Tree(); tree.nodes = {r.code: r, it.code: it}; r.parent = None
+        plan = build_plan_from_report(str(p), group_dir, tree)
+        renames = [it for it in plan.items if it[0] == OP_RENAME]
+        self.assertEqual(len(renames), 1, f"ожидали 1 переименование: {plan.items}{plan.skipped}")
+        new_name = Path(renames[0][2]).name
+        # код сохраняется
+        self.assertTrue(new_name.startswith("НФ-00029725"), new_name)
+        # расширение сохраняется
+        self.assertTrue(new_name.endswith(".rar"), new_name)
+        # полный путь влезает
+        full_len = len(str(group_dir)) + 1 + len(folder_name) + 1 + len(new_name)
+        self.assertLessEqual(full_len, MAX_FILE_PATH, f"путь {full_len} > {MAX_FILE_PATH}: {new_name}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
