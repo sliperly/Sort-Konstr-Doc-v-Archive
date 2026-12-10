@@ -32,6 +32,7 @@ ROOT_LABEL = "(корень архива)"
 CODE_IN_NAME = re.compile(r"(?<![0-9A-Za-zА-Яа-яЁё])[НH][ФΦ]-(\d{8})(?!\d)")
 
 FOLDER_SUGGEST_CUTOFF = 0.75     # похожесть имён папок для подсказки «опечатка?»
+FOLDER_SUGGEST_MAX_CANDIDATES = 5  # до скольких близких групп брать для листа «Предложения по папкам»
 FILE_SUGGEST_MIN_RATIO = 0.5     # минимальная похожесть названия для подсказки по файлу без кода
 FILE_SUGGEST_MAX_CANDIDATES = 1500
 NOISE_WORDS = {"копия", "copy"}
@@ -126,6 +127,7 @@ class FolderInfo:
     files_direct: int = 0
     files_total: int = 0
     dup_note: str = ""
+    candidates: list = field(default_factory=list)   # [(имя группы, код, уверенность), ...] для выбора
 
 
 def _fmt_paths(paths, limit=3) -> str:
@@ -149,6 +151,44 @@ def _suggest_folder(parents, seg, exp):
     if same:
         return "", f"папка с таким именем в структуре находится здесь: {_fmt_paths(same)}"
     return "", ""
+
+
+def suggest_folder_candidates(parents, seg, exp, cutoff=0.55, n=3):
+    """До n близких по названию групп УНФ для переименования папки.
+
+    Сначала ищем среди детей группы-родителя (наиболее вероятные), при нехватке —
+    по всему дереву групп УНФ (например, папка попала в чужую категорию).
+    Возвращает список кортежей (название_группы, код).
+    """
+    out = []
+    seen = set()
+    # 1) дети группы-родителя
+    siblings = [c for p in parents for c in exp.children.get(p, [])]
+    keys = {}
+    for c in siblings:
+        keys.setdefault(loose_key(exp.groups[c].title), c)
+    close = difflib.get_close_matches(loose_key(seg), list(keys), n=n, cutoff=cutoff)
+    for ck in close:
+        code = keys[ck]
+        title = exp.groups[code].title
+        if code not in seen:
+            seen.add(code)
+            out.append((title, code))
+    # 2) если не хватило — по всему дереву групп
+    if len(out) < n:
+        all_keys = {}
+        for code, g in exp.groups.items():
+            all_keys.setdefault(loose_key(g.title), code)
+        close_all = difflib.get_close_matches(loose_key(seg), list(all_keys), n=n, cutoff=cutoff)
+        for ck in close_all:
+            code = all_keys[ck]
+            if code in seen:
+                continue
+            seen.add(code)
+            out.append((exp.groups[code].title, code))
+            if len(out) >= n:
+                break
+    return out[:n]
 
 
 def analyze_folders(folders, files, exp: Expected):
@@ -181,6 +221,9 @@ def analyze_folders(folders, files, exp: Expected):
         info = FolderInfo(path, STATUS_NONE, [], None, files_direct=direct[path], files_total=total[path])
         if not codes:
             info.suggestion, info.detail = _suggest_folder(parents, seg, exp)
+            # до 3 кандидатов (имя, код, уверенность) для выбора на листе «Предложения по папкам»
+            for title, code in suggest_folder_candidates(parents, seg, exp):
+                info.candidates.append((title, code))
         elif len(set(codes)) > 1:
             info.status, info.codes, info.level = STATUS_AMBIG, list(dict.fromkeys(codes)), level
             info.detail = "группы УНФ: " + "; ".join(f"{c} «{'/'.join(exp.groups[c].parts)}»" for c in info.codes)
@@ -280,6 +323,98 @@ class FileFinding:
     suggestion: str = ""
 
 
+def archive_namelist(path: str):
+    """Список путей внутри архива (.7z/.rar/.zip) БЕЗ распаковки. None — не удалось прочитать."""
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == ".7z":
+            import py7zr
+            with py7zr.SevenZipFile(path, "r") as z:
+                return z.getnames()
+        if ext == ".rar":
+            import rarfile
+            with rarfile.RarFile(path) as z:
+                return z.namelist()
+        if ext == ".zip":
+            import zipfile
+            with zipfile.ZipFile(path) as z:
+                return z.namelist()
+    except Exception:
+        return None
+    return None
+
+
+def article_from_basename(basename: str) -> str:
+    """Артикул (чертёжное обозначение) из имени файла/папки внутри архива.
+    Первый токен до пробела. Артикул оканчивается на `.XX.XX.XXX` (например
+    `НТИП-664.00.00.000`, `ЗВП-1.6х0.9х0.3-01.00.000`), разделителем может быть
+    точка или дефис. Возвращает весь токен-артикул или пустую строку. Без ведущих !/X."""
+    import os as _os
+    stem = _os.path.splitext(basename)[0]
+    token = re.split(r"\s", stem)[0]
+    if not token:
+        return ""
+    # артикул заканчивается номером счёта: <цифры>.<две цифры>.<три цифры>
+    if not re.search(r"(?:\.|-)\d+\.\d\d\.\d\d\d$", token):
+        return ""
+    return token.lstrip("!XxХх")
+
+
+def find_code_by_article_in_tree(name: str, tree) -> str:
+    """Ищет код НФ-XXXXXXXX по артикулу в дереве УНФ. Артикул извлекается из оглавления
+    архива (передаём уже готовый артикул как `name`). Совпадение по префиксу (мин. 5 символов),
+    неоднозначность -> пустая строка."""
+    import re as _re
+    art = (name or "").strip()
+    if not art:
+        return ""
+    def norm(s):
+        return _re.sub(r"[^a-zа-я0-9]", "", s.lower().replace("х", "x").replace("Х", "x"))
+    target = norm(art)
+    if len(target) < 5:
+        return ""
+    matches = []
+    for node in tree.nodes.values():
+        if getattr(node, "is_group", True) or not getattr(node, "article", ""):
+            continue
+        nn = norm(node.article)
+        if len(nn) >= 5 and (nn.startswith(target) or target.startswith(nn)):
+            matches.append(node.code)
+    matches = list(dict.fromkeys(matches))
+    return matches[0] if len(matches) == 1 else ""
+
+
+def detect_code_inside_archive(file, root, tree) -> str:
+    """Пытается найти код НФ-XXXXXXXX или артикул внутри архива файла без кода в имени.
+    Возвращает код (если сошёлся с УНФ) или пустую строку. root — корень архива, tree — дерево УНФ."""
+    import os as _os
+    p = _os.path.join(str(root), file.folder, file.name) if file.folder else _os.path.join(str(root), file.name)
+    lst = archive_namelist(p)
+    if not lst:
+        return ""
+    nf_codes = []
+    arts = set()
+    for entry in lst:
+        base = _os.path.basename(str(entry))
+        a = article_from_basename(base)
+        if a:
+            arts.add(a)
+        m = re.search(r"НФ-\d{8}", str(entry))
+        if m:
+            nf_codes.append(m.group(0))
+    # Прямой код НФ в оглавлении — приоритет (уже код, не артикул).
+    if nf_codes:
+        return nf_codes[0]
+    # Правило: главный артикул в многосоставном архиве — тот, что оканчивается
+    # на `.00.000` (сборочный чертёж изделия); `-01.00.003`, `-01.00.006` —
+    # второстепенные узлы/детали и в расчёт главного не берутся.
+    mains = [a for a in arts if re.search(r"\.00\.000$", a)]
+    if len(mains) != 1:
+        # 0 — нет главного чертежа; >1 — неоднозначно. Не распознаём надёжно.
+        return ""
+    return find_code_by_article_in_tree(mains[0], tree)
+
+
 def find_codes(name: str):
     """Коды НФ в имени файла: [(канонический код, как написано в имени)], без повторов."""
     seen, out = set(), []
@@ -304,6 +439,7 @@ def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=N
     findings: list = []
     stats = Counter()
     by_code = defaultdict(list)
+    detected_files = defaultdict(list)   # код артикула -> список распознанных DiskFile
     root_len = len(str(root)) if root else 0
 
     for f in files:
@@ -347,6 +483,21 @@ def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=N
             stats["без кода"] += 1
             stem = os.path.splitext(f.name)[0]
             hint = suggester.suggest(stem) if suggester else ""
+            # признак вывода из обращения — не угадываем код, файл идёт в ручной разбор
+            detected = ""
+            if getattr(f, "is_archive", True) and root is not None:
+                detected = detect_code_inside_archive(f, root, tree)
+            if detected:
+                # артикул/код найден ВНУТРИ архива. Дорожку выбираем по числу экземпляров кода:
+                # уникальный код -> переименовать на месте; код в нескольких экземплярах -> дубль.
+                # Сюда добавляем в by_code (чтобы дубли ловились в «Дубли по коду»), а пометку
+                # для листа «Файлы» выставим на втором проходе по завершении classify_files.
+                detected_files[detected].append(f)
+                findings.append(FileFinding(
+                    "распознан по артикулу внутри архива", WARN, f, (detected,), "", folder_status,
+                    f"код не в имени файла; распознан внутри архива по артикулу: {detected}",
+                    ""))
+                continue
             findings.append(FileFinding(
                 "нет кода НФ", WARN, f, (), "", folder_status,
                 "по имени файла изделие не определить; файл не переносится",
@@ -423,4 +574,21 @@ def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=N
                 suggestion += " (в названии из УНФ есть недопустимые символы; правило замены не принято)"
             findings.append(FileFinding(kind, INFO, f, (code,), expected_folder, folder_status,
                                         "формат имени: «НФ-XXXXXXXX Название из УНФ»", suggestion))
+    # Второй проход: для файлов, распознанных по артикулу внутри архива, выбираем дорожку
+    # по числу экземпляров кода. Уникальный код -> переименовать на месте; код в нескольких
+    # экземплярах (дубли одного изделия, код уникален) -> дубль, в «Дубли по коду» (исключается).
+    for fd in findings:
+        if fd.kind != "распознан по артикулу внутри архива" or not fd.codes:
+            continue
+        code = fd.codes[0]
+        total = len(detected_files.get(code, [])) + len(by_code.get(code, []))
+        by_code[code].append(fd.file)
+        if total <= 1:
+            # единственный экземпляр изделия — переименовываем на месте
+            fd.kind = "переименовать по артикулу, найденному внутри архива"
+            fd.suggestion = f"переименовать на месте в «{code} ...» по УНФ"
+        else:
+            # несколько экземпляров одного кода (дубль) — уходит в «Дубли по коду» -> в исключённую
+            fd.kind = "дубль по артикулу, найденному внутри архива"
+            fd.suggestion = "несколько экземпляров одного изделия; дубль убирается в исключённую"
     return findings, stats, by_code

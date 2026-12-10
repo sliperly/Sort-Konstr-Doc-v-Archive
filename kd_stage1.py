@@ -275,7 +275,13 @@ def xl(value):
     return value
 
 
+REPORT_MAX_WIDTH = 185  # зарезервировано; автоподгон ширины больше не применяется по умолчанию
+
+
 def write_table(wb, title, headers, rows, widths, severity_col=None):
+    """Формирует лист отчёта. Ширины колонок берутся из `widths` как есть —
+    значения по умолчанию для каждого листа заданы в вызовах (см. kd_stage2.py)."""
+    widths = list(widths)
     ws = wb.create_sheet(title)
     ws.append(headers)
     for cell in ws[1]:
@@ -284,6 +290,11 @@ def write_table(wb, title, headers, rows, widths, severity_col=None):
         cell.alignment = Alignment(wrap_text=True, vertical="top")
     for row in rows:
         ws.append([xl(c) for c in row])
+    # перенос текста для всех ячеек данных (удобочитаемость без растягивания колонок),
+    # высота строки подбирается Excel автоматически (фикс. высота не задаётся)
+    for rr in range(2, len(rows) + 2):
+        for cc in range(1, len(headers) + 1):
+            ws.cell(row=rr, column=cc).alignment = Alignment(wrap_text=True, vertical="top")
     ws.freeze_panes = "A2"
     if rows:
         ws.auto_filter.ref = f"A1:{get_column_letter(len(headers))}{len(rows) + 1}"

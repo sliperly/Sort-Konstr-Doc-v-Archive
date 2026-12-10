@@ -196,20 +196,58 @@ def main(argv=None) -> int:
                           key=lambda r: r[0].casefold())
 
     # Лист «Предложения по папкам» (ТЗ 9.2): папки диска, которым программа предлагает
-    # соответствие группе УНФ. Колонку «Код группы» заполняет пользователь для подтверждения;
-    # подтверждение импортируется в SQLite на этапе 3.
+    # соответствие группе УНФ. Пользователь выбирает вариант в колонке «Выбор» (имя + код)
+    # или вводит своё; подтверждённый выбор применяет этап 3.
+    # Папки диска, попавшие в список проблемных, сверяем на «пустоту по данным архива».
+    # «Пуста по данным» = во всём поддереве нет ни одного архива (.7z/.rar/.zip), которые
+    # и являются данными архива КД (решение №24). Прочее (не-архивы, пустые подпапки) не считается.
+    def _is_empty_by_archives(folder_path: str) -> bool:
+        prefix = folder_path + "/"
+        for f in scan.files:
+            if f.folder == folder_path or f.folder.startswith(prefix):
+                if f.is_archive:
+                    return False
+        return True
+
     proposal_rows = []
     for path in sorted(folder_info, key=str.casefold):
         i = folder_info[path]
-        if not i.suggestion:
+        cands = getattr(i, "candidates", None) or []
+        # только папки, требующие решения: нет в структуре / отличается знаками / неоднозначно
+        if i.status not in (STATUS_NONE, STATUS_PUNCT, STATUS_AMBIG):
             continue
+        # Данными архива КД считаются только .7z/.rar/.zip (решение №24).
+        # ПУСТАЯ по таким данным папка (ни одного архива во всём поддереве) — вариантов
+        # переименования нет: ей предлагаем только «Удалить». Раз она не определяется в УНФ
+        # по своему месту и данных в ней нет — папка лишняя и её удаление и есть решение.
+        # Непустые по данным папки — только варианты переименования/слияния (без «Удалить»).
+        empty_by_data = _is_empty_by_archives(path)
+        main = ""
+        import re as _re
+        m = _re.search(r"переименовать в «([^»]+)»", i.suggestion)
+        if m:
+            main = m.group(1)
+        seen = set()
+        variants = []
+        for title, code in cands:
+            lbl = title if not code else f"{title} ({code})"
+            if lbl not in seen:
+                seen.add(lbl)
+                variants.append(lbl)
+        if empty_by_data:
+            variants = ["Удалить"]
+        else:
+            if main and main not in seen and main not in [v.split(" (")[0] for v in variants]:
+                variants.insert(0, f"{main}")
         certainty = ""
         if len(i.codes) == 1:
             certainty = "высокая" if i.level == 0 else ("средняя" if i.level == 1 else "низкая")
-        proposed_group = "/".join(exp.groups[i.codes[0]].parts) if len(i.codes) == 1 else ""
+        group_path_of = "/".join(exp.groups[i.codes[0]].parts) if len(i.codes) == 1 else ""
         proposed_code = i.codes[0] if len(i.codes) == 1 else ""
-        proposal_rows.append([path, proposed_group, proposed_code, certainty,
-                              i.suggestion, ""])   # колонка "Код группы (подтвердить)"
+        # перечень вариантов удобным для человека текстом (имя + код) или «Удалить»
+        variants_text = " | ".join(variants) if variants else ""
+        proposal_rows.append([path, group_path_of, proposed_code, certainty,
+                              i.suggestion, variants_text, ""])   # последняя — колонка «Выбор»
     proposal_rows.sort(key=lambda r: (r[3], r[0].casefold()))
 
     file_rows = []
@@ -266,18 +304,33 @@ def main(argv=None) -> int:
     write_table(wb, "Папки",
                 ["Серьёзность", "Путь на диске", "Уровень", "Статус", "Группа в структуре", "Код группы",
                  "Файлов прямо", "Файлов всего", "Подробности", "Рекомендация"],
-                folder_rows, [14, 70, 8, 40, 60, 14, 10, 10, 70, 60], severity_col=0)
+                folder_rows, [13.29, 47.14, 12.14, 20.14, 27.71, 15.14, 10.43, 8.71, 64.0, 27.71], severity_col=0)
     write_table(wb, "Нет на диске", ["Группа в структуре", "Изделий прямо", "Изделий всего", "Код группы"],
                 missing_rows, [90, 12, 12, 14])
-    write_table(wb, "Предложения по папкам",
+    ws_prop = write_table(wb, "Предложения по папкам",
                 ["Путь на диске", "Предлагаемая группа", "Код группы", "Уверенность", "Основание",
-                 "Код группы (подтвердить)"],
-                proposal_rows, [70, 60, 14, 12, 70, 14])
+                 "Варианты (имя + код)", "Выбор"],
+                proposal_rows, [55.57, 33.43, 11.0, 16.43, 38.29, 72.0, 11.0])
+    # выпадашка в колонке «Выбор» (G): варианты из колонки «Варианты (имя + код)» той же строки,
+    # разделённые « | ». Пустая ячейка = пропуск, свободный ввод разрешён (errorStyle=warning).
+    from openpyxl.worksheet.datavalidation import DataValidation
+    for rr in range(2, 2 + len(proposal_rows)):
+        cell_variants = ws_prop.cell(row=rr, column=6).value or ""
+        options = [v.strip() for v in str(cell_variants).split("|") if v.strip()]
+        if not options:
+            continue
+        # добавить свободный ввод через отдельное значение-подсказку нельзя; поэтому
+        # разрешаем пустое и любой текст при помощи errorStyle=warning
+        d = DataValidation(type="list", formula1='"' + ",".join(options) + '"',
+                           allow_blank=True, showErrorMessage=False, showInputMessage=True)
+        d.errorStyle = "warning"
+        ws_prop.add_data_validation(d)
+        d.add(ws_prop.cell(row=rr, column=7))
     if not args.folders_only:
         write_table(wb, "Файлы",
                     ["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код", "Ожидаемая папка",
                      "Подробности", "Рекомендация", "Размер КБ", "Изменён"],
-                    file_rows, [14, 34, 50, 60, 30, 14, 60, 60, 70, 10, 16], severity_col=0)
+                    file_rows, [9.71, 21.86, 54.57, 23.29, 14.43, 14.86, 23.29, 33.57, 26.29, 8.57, 17.0], severity_col=0)
         write_table(wb, "Дубли по коду",
                     ["Группа", "Код", "Где лежат", "Содержимое", "Папка на диске", "Файл", "Размер КБ", "Изменён",
                      "Ожидаемая папка"], dup_rows, [8, 14, 16, 40, 60, 50, 10, 16, 60])

@@ -30,11 +30,17 @@ RETIRED_PREFIX_RE = r"[!XxХх]+"
 # Сегмент папки, который НЕ является целевой папкой УНФ. Перенос в неё не формируется.
 DUP_FOLDER_SEGMENT = "дубли"
 
+# Метка корня архива в отчёте этапа 2 (лист «Папка на диске» для файлов в корне).
+# Это НЕ реальная подпапка — при построении пути файла её нужно считать пустой.
+ROOT_LABEL = "(корень архива)"
+
 # Операции плана
 OP_MOVE = "перенос"
 OP_RENAME = "переименование"
 OP_TO_RETIRED = "в исключённую номенклатуру"
 OP_FOLDER_RENAME = "переименование папки"
+OP_MERGE_FOLDER = "слияние папки"
+OP_DELETE_FOLDER = "удаление папки"
 
 
 class Db:
@@ -108,9 +114,14 @@ class Plan:
     def __init__(self, db: Db):
         self.db = db
         self.items = []
+        self.skipped = []   # строки отчёта, которые НЕ удалось сопоставить (для вывода в --plan)
 
     def add(self, op_type, src, dst, code=None, size=None, sha256=None):
         self.items.append((op_type, src, dst, code, size, sha256))
+
+    def skip(self, reason, path=""):
+        """Отмечает строку отчёта, которую пришлось пропустить (с причиной)."""
+        self.skipped.append((reason, path))
 
     def build_sqlite(self):
         """Сохраняет план в SQLite (статус planned)."""
@@ -254,7 +265,7 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
 
     # Порядок применения: сначала переносы, потом исключения, потом переименования папок,
     # чтобы переносимый файл не натыкался на ещё не убранный дубль.
-    order = {OP_MOVE: 0, OP_RENAME: 0, OP_TO_RETIRED: 1, OP_FOLDER_RENAME: 2}
+    order = {OP_MOVE: 0, OP_RENAME: 0, OP_TO_RETIRED: 1, OP_FOLDER_RENAME: 2, OP_MERGE_FOLDER: 2, OP_DELETE_FOLDER: 2}
     items = sorted(plan.items, key=lambda it: order.get(it[0], 3))
 
     if not confirm:
@@ -309,7 +320,15 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
                 # если источник уже сдвинут переносом в этом прогоне — ищем актуальный путь
                 if not src_p.exists() and src_p.name in moved_files:
                     src_p = Path(moved_files[src_p.name])
-                safe_move(src_p, Path(dst))
+                # целевой путь пересчитываем В МОМЕНТ применения через retired_target: имя по коду+дате,
+                # а при совпадении с уже существующим файлом в Исключённой добавляется _NNN.
+                # Это важно, когда в один прогон в Исключённую уходит несколько файлов одного кода —
+                # иначе все получали бы одинаковое имя по времени запуска (конфликт).
+                dst_p = Path(dst)
+                retire_folder = Path(dst_p).parent
+                actual_dst = retired_target(Path(retired_root), str(retire_folder.relative_to(Path(retired_root))),
+                                            src_p.name, code)
+                safe_move(src_p, actual_dst)
                 # файл покинул действующий архив — удаляем запись о его переносе из реестра
                 moved_files.pop(src_p.name, None)
                 db.mark_done(op_id, "ok")
@@ -319,6 +338,42 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
                 if Path(dst).exists():
                     raise FileExistsError(f"цель уже существует — не переименовываю: {dst}")
                 Path(src).rename(Path(dst))
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
+            elif op_type == OP_MERGE_FOLDER:
+                # слияние папки-дубля (src) в существующую правильную папку (dst):
+                # переносим содержимое src в dst без перезаписи, затем пустую src — в Исключённую.
+                src_p, dst_p = Path(src), Path(dst)
+                if not dst_p.is_dir():
+                    raise FileNotFoundError(f"целевая папка для слияния не существует: {dst}")
+                if not src_p.is_dir():
+                    raise FileNotFoundError(f"папка-источник для слияния не существует: {src}")
+                # переносим каждый элемент src в dst, не перезаписывая существующее
+                for item in os.listdir(src_p):
+                    spath = src_p / item
+                    dpath = dst_p / item
+                    if dpath.exists():
+                        # конфликт — не трогаем существующее, потомок источника станет дублем
+                        raise FileExistsError(f"при слиянии цель занята: {dpath}")
+                    safe_move(spath, dpath)
+                # папка-источник теперь пуста — переносим её в Исключённую
+                if retired_root and src_p.is_dir():
+                    retire = retired_target(retired_root, src_p.parent.name, src_p.name, code)
+                    safe_move(src_p, retire)
+                    stats["to_retired"] += 1
+                else:
+                    src_p.rmdir()  # если Исключённой нет — удаляем пустую (по ТЗ допустимо)
+                db.mark_done(op_id, "ok")
+                stats["done"] += 1
+            elif op_type == OP_DELETE_FOLDER:
+                # полное удаление ПУСТОЙ папки (безопасно: rmdir не удалит непустую)
+                src_p = Path(src)
+                if not src_p.exists():
+                    raise FileNotFoundError(f"папка не найдена: {src}")
+                if src_p.is_dir():
+                    if any(src_p.iterdir()):
+                        raise OSError("папка не пуста — удаление отменено")
+                    src_p.rmdir()
                 db.mark_done(op_id, "ok")
                 stats["done"] += 1
             else:  # OP_RENAME — переименование файла
@@ -422,6 +477,8 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             folder = str(g(row, "Папка на диске") or "")
             code = str(g(row, "Код") or "").strip()
             expect = str(g(row, "Ожидаемая папка") or "").strip()
+            # «(корень архива)» — это метка корня, а не подпапка: такой folder трактуем как пустой
+            folder = "" if folder == ROOT_LABEL else folder
             src = archive_root / folder / fname if folder else archive_root / fname
             if src.name.startswith("_"):
                 continue
@@ -436,8 +493,9 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                     and not _is_dup_folder(expect) and _count_codes(fname) <= 1:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
                 plan.add(OP_MOVE, str(src), str(dst), code=code)
-            # переименование по УНФ (имя меняется на актуальное из выгрузки)
-            elif kind and code and "формат" in kind:
+            # переименование на месте по УНФ (имя меняется на «код название»).
+            # Подходит как для файлов с «формат» в имени, так и для распознанного внутри архива.
+            elif kind and code and ("формат" in kind or "переименовать по артикулу, найденному внутри архива" in kind):
                 name = node_name(code)
                 if name:
                     ext = os.path.splitext(fname)[1]
@@ -482,14 +540,17 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                 # файлы с несколькими кодами в исключённую автоматически не уходят
                 if _count_codes(fname) > 1:
                     continue
+                folder = "" if folder == ROOT_LABEL else folder
                 src = archive_root / folder / fname if folder else archive_root / fname
                 # сохраняем структуру папок + дата/время в имени (ТЗ 6.6/10)
                 dst = retired_target(retired_root, folder, fname, code)
                 plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
 
     # --- Лист «Предложения по папкам» ---
-    # Переименование/перемещение папок по подтверждённым соответствиям (ТЗ 9.2).
+    # Переименование/перемещение папок по выбору пользователя (ТЗ 9.2).
+    # Колонка «Выбор» содержит либо «Имя (НФ-код)», либо просто «Имя» (свой ввод).
     if "Предложения по папкам" in wb.sheetnames:
+        import re as _re
         ws = wb["Предложения по папкам"]
         rows = list(ws.iter_rows(values_only=True))
         header = rows[0]
@@ -500,20 +561,40 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
         for row in rows[1:]:
             if not row or not row[0]:
                 continue
-            disk_path = str(g(row, "Путь на диске") or "")
-            # подтверждённый код — из колонки «Код группы (подтвердить)», иначе из «Код группы»
-            confirmed = str(g(row, "Код группы (подтвердить)") or "").strip()
-            proposed = str(g(row, "Код группы") or "").strip()
-            folder_code = confirmed or proposed
-            if not folder_code or not disk_path:
+            disk_path = str(g(row, "Путь на диске") or "").strip()
+            choice = str(g(row, "Выбор") or "").strip()
+            if not disk_path or not choice:
+                continue
+            src = archive_root / disk_path
+            # выбор «Удалить» — полностью стереть пустую папку
+            if choice.strip() == "Удалить":
+                plan.add(OP_DELETE_FOLDER, str(src), "", code="")
+                continue
+            # код из «Имя (НФ-000…)», если есть
+            m = _re.search(r"\(?(НФ-\d{8})\)?", choice)
+            folder_code = m.group(1) if m else ""
+            if not folder_code:
+                # свой ввод без кода — найти группу УНФ по точному имени
+                name_only = _re.sub(r"\s*\(НФ-\d{8}\)\s*$", "", choice).strip()
+                for code, node in tree.nodes.items():
+                    if node.is_group and node.name.strip() == name_only:
+                        folder_code = code
+                        break
+            if not folder_code:
+                plan.skip("код группы не определён (нет НФ-номера или такой группы)", disk_path)
                 continue
             new_rel = group_path(tree, folder_code)
             if not new_rel:
+                # код есть, но нет дерева УНФ (не передан --unf) ИЛИ код отсутствует в дереве.
+                # Раньше это было молчаливое continue — папка тихо терялась из плана.
+                plan.skip(f"нет пути в структуре УНФ для {folder_code}: укажите --unf или проверьте код", disk_path)
                 continue
-            src = archive_root / disk_path
             dst = archive_root / new_rel
             if dst != src:
-                plan.add(OP_FOLDER_RENAME, str(src), str(dst), code=folder_code)
+                # если целевая папка уже существует на диске — это слияние папки-дубля,
+                # а не переименование (иначе упрёмся в конфликт dst.exists()).
+                op = OP_MERGE_FOLDER if Path(dst).is_dir() else OP_FOLDER_RENAME
+                plan.add(op, str(src), str(dst), code=folder_code)
 
     wb.close()
     return plan
@@ -544,6 +625,8 @@ if __name__ == "__main__":
         print(f"Сформирован план: {len(plan)} операций.")
         for it in plan.items:
             print("  ", it[0], "|", it[1], "->", it[2], (f"| {it[3]}" if it[3] else ""))
+        for reason, path in plan.skipped:
+            print(f"  ! ПРОПУЩЕНО: {reason}" + (f"  [{path}]" if path else ""))
         print("План НЕ применялся (для применения нужен --apply и пароль).")
         sys.exit(0)
 

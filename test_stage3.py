@@ -9,8 +9,10 @@ import unittest
 from pathlib import Path
 
 from kd_stage3 import (OP_FOLDER_RENAME, OP_MOVE, OP_RENAME, OP_TO_RETIRED, Db, Plan,
-                       apply_plan, article_from_name, find_code_by_article, is_retired_name,
-                       recover, safe_move)
+                       apply_plan, article_from_name, build_plan_from_report,
+                       find_code_by_article, is_retired_name, recover, retired_target, safe_move)
+
+import openpyxl
 
 
 class ArticleTests(unittest.TestCase):
@@ -100,6 +102,31 @@ class PlanTests(unittest.TestCase):
         self.assertTrue(src.exists())   # источник не тронут
         self.assertEqual(dst.read_text(), "y")  # цель не перезаписана
 
+    def test_to_retired_same_code_adds_suffix(self):
+        """Несколько файлов одного кода в Исключённую в один прогон — не должны
+        конфликтовать по имени: второму/третьему добавляется _NNN."""
+        d = Path(tempfile.mkdtemp())
+        retired = d / "Исключенная номенклатура"
+        src_dir = d / "Готовая номенклатура" / "Зонты"
+        src_dir.mkdir(parents=True)
+        code = "НФ-00015502"
+        names = ["Зонт 1250.7z", "Зонт 2100.7z", "Зонт 3000.7z"]
+        for i, n in enumerate(names):
+            (src_dir / n).write_bytes(b"x" * i)
+        db = Db(d / "log.db")
+        plan = Plan(db)
+        folder = "Зонты"
+        for n in names:
+            dst = retired_target(retired, folder, n, code)  # одинаковый на этапе плана
+            plan.add(OP_TO_RETIRED, str(src_dir / n), str(dst), code=code)
+        res = apply_plan(db, plan, confirm=True, retired_root=retired)
+        self.assertEqual(res["errors"], 0, f"ошибки: {res}")
+        # все три файла в Исключённой, имена различаются суффиксом
+        files = {p.name for p in retired.rglob("*") if p.is_file()}
+        self.assertEqual(len(files), 3, f"файлы в Исключённой: {files}")
+        self.assertTrue(any(n.endswith("_001.7z") for n in files))
+        self.assertTrue(any(n.endswith("_002.7z") for n in files))
+
     def test_recover(self):
         d = Path(tempfile.mkdtemp())
         src = d / "a.7z"; src.write_text("x")
@@ -114,6 +141,53 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(len(stale), 1)
         st = db.conn.execute("SELECT status FROM operations WHERE id=?", (oid,)).fetchone()[0]
         self.assertEqual(st, "started")
+
+
+class BuildPlanTests(unittest.TestCase):
+    """Проверка, что build_plan_from_report формирует операцию переименования папки
+    по строке «Предложения по папкам» с выбранным значением «Имя (НФ-код)»."""
+
+    def _make_report(self, d: Path):
+        p = d / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Предложения по папкам"
+        ws.append(["Путь на диске", "Предлагаемая группа", "Код группы", "Уверенность",
+                   "Основание", "Варианты (имя + код)", "Выбор"])
+        ws.append(["Номенклатура ДОДО/Мебель Додо/EasySpot/Столы", "", "", "",
+                   "", "1.1. Столы (НФ-00006830)", "1.1. Столы (НФ-00006830)"])
+        ws.append(["Номенклатура ДОДО/Мебель Додо/EasySpot/Пусто", "", "", "",
+                   "", "Удалить", ""])
+        wb.save(p)
+        return p
+
+    def _stub_tree(self):
+        class N:
+            def __init__(self, code, name, parent=None, is_group=True):
+                self.code = code; self.name = name; self.parent = parent; self.is_group = is_group
+        # дерево: корень -> EasySpot -> "1.1. Столы"
+        r = N("root", "Номенклатура ДОДО")
+        es = N("es", "Мебель Додо", r.code)
+        st = N("НФ-00006830", "1.1. Столы", es.code)
+        # to let group_path walk via parent codes, nodes keyed by code with .parent as parent CODE
+        nodes = {r.code: r, es.code: es, st.code: st}
+        nodes[r.code].parent = None
+        class Tree: pass
+        t = Tree(); t.nodes = nodes
+        return t
+
+    def test_folder_rename_from_choice(self):
+        d = Path(tempfile.mkdtemp())
+        report = self._make_report(d)
+        tree = self._stub_tree()
+        db = Db(d / "stage3_plan.db")
+        import kd_stage3 as S
+        plan = build_plan_from_report(str(report), Path(d), tree)
+        ops = [it for it in plan.items if it[0] == OP_FOLDER_RENAME]
+        self.assertEqual(len(ops), 1, f"ожидали 1 переименование, получили {len(ops)}: {plan.items}{plan.skipped}")
+        self.assertTrue("1.1. Столы" in ops[0][2])
+        # пустая (без выбора) строка не должна породить удаление
+        self.assertEqual([it for it in plan.items if it[0].startswith("удаление")], [])
 
 
 if __name__ == "__main__":
