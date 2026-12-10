@@ -165,12 +165,13 @@ class BuildPlanTests(unittest.TestCase):
         class N:
             def __init__(self, code, name, parent=None, is_group=True):
                 self.code = code; self.name = name; self.parent = parent; self.is_group = is_group
-        # дерево: корень -> EasySpot -> "1.1. Столы"
+        # дерево: корень -> EasySpot -> "1.1. Столы" + изделие в нём
         r = N("root", "Номенклатура ДОДО")
         es = N("es", "Мебель Додо", r.code)
         st = N("НФ-00006830", "1.1. Столы", es.code)
+        item = N("НФ-00029725", "Вешалка 3 крючка", st.code, is_group=False)
         # to let group_path walk via parent codes, nodes keyed by code with .parent as parent CODE
-        nodes = {r.code: r, es.code: es, st.code: st}
+        nodes = {r.code: r, es.code: es, st.code: st, item.code: item}
         nodes[r.code].parent = None
         class Tree: pass
         t = Tree(); t.nodes = nodes
@@ -188,6 +189,32 @@ class BuildPlanTests(unittest.TestCase):
         self.assertTrue("1.1. Столы" in ops[0][2])
         # пустая (без выбора) строка не должна породить удаление
         self.assertEqual([it for it in plan.items if it[0].startswith("удаление")], [])
+
+    def test_rename_code_not_at_start(self):
+        """Файл с видом «код не в начале имени файла» должен переименоваться на месте
+        в формат «НФ-код Название» (код в имени есть, но не в начале)."""
+        d = Path(tempfile.mkdtemp())
+        group_dir = d / "Столы"
+        group_dir.mkdir(parents=True)
+        src = group_dir / "Вешалка 3 крючка (НФ-00029725).rar"
+        src.write_bytes(b"x")
+        p = d / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Файлы"
+        ws.append(["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код",
+                   "Ожидаемая папка", "Подробности", "Рекомендация", "Размер КБ", "Изменён"])
+        ws.append(["инфо", "код не в начале имени файла", "Вешалка 3 крючка (НФ-00029725).rar",
+                   "Столы", "совпадает", "НФ-00029725", "Столы",
+                   "формат имени: «НФ-XXXXXXXX Название из УНФ»",
+                   "НФ-00029725 Вешалка 3 крючка.rar", 1, "2026-01-01 10:00"])
+        wb.save(p)
+        db = Db(d / "log.db")
+        plan = build_plan_from_report(str(p), Path(d), self._stub_tree())
+        renames = [it for it in plan.items if it[0] == OP_RENAME]
+        self.assertEqual(len(renames), 1, f"ожидали 1 переименование, получили {len(renames)}: {plan.items}{plan.skipped}")
+        self.assertEqual(Path(renames[0][1]).name, "Вешалка 3 крючка (НФ-00029725).rar")
+        self.assertEqual(Path(renames[0][2]).name, "НФ-00029725 Вешалка 3 крючка.rar")
 
 
 if __name__ == "__main__":

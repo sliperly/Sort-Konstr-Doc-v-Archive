@@ -494,8 +494,13 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
                 plan.add(OP_MOVE, str(src), str(dst), code=code)
             # переименование на месте по УНФ (имя меняется на «код название»).
-            # Подходит как для файлов с «формат» в имени, так и для распознанного внутри архива.
-            elif kind and code and ("формат" in kind or "переименовать по артикулу, найденному внутри архива" in kind):
+            # Охватывает: файлы с «формат» в имени, распознанный внутри архива артикул,
+            # и «код не в начале имени файла» (код в конце/середине — приводим к формату).
+            elif kind and code and (
+                "формат" in kind
+                or "переименовать по артикулу, найденному внутри архива" in kind
+                or "код не в начале имени файла" in kind
+            ):
                 name = node_name(code)
                 if name:
                     ext = os.path.splitext(fname)[1]
