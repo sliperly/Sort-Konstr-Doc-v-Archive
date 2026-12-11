@@ -23,7 +23,7 @@
 import sqlite3
 from pathlib import Path
 
-from kd_common import MAX_FILE_PATH
+from kd_common import INBOX_ROOT, MAX_FILE_PATH, UNF_REPORT
 
 # Признак вывода из обращения: имя начинается с одного или нескольких `!` и/или `X`/`x`.
 # Кириллическая Х и латинская X, любой регистр, в любых сочетаниях с `!` перед основным текстом.
@@ -478,6 +478,23 @@ def _split_ext_of_tail(name: str):
     return name[:dot], name[dot:]
 
 
+def _path_too_long(dst: Path, archive_root: Path) -> bool:
+    """True, если полный путь до файла dst превысит предел MAX_FILE_PATH.
+
+    Защита от создания недоступных на диске путей (ТЗ 4.4): приложение не должно
+    переименованием/переносом порождать файл с путём длиннее предела, т.к. такой
+    файл нельзя открыть средствами Windows. Путь = корень + папка + имя.
+    """
+    root_s = str(archive_root)
+    full = str(dst)
+    if full.startswith(root_s):
+        return len(full) > MAX_FILE_PATH
+    # целевой путь не под корнем (стресс-случай) — считаем по формуле как этап 2
+    folder = str(dst.parent)
+    rel = folder[len(root_s):].lstrip("\\/") if folder.startswith(root_s) else ("" if str(dst.parent) in (".", "\\", "/") else folder)
+    return _full_path_len(archive_root, rel, dst.name) > MAX_FILE_PATH
+
+
 def _is_dup_folder(expect: str) -> bool:
     """True, если ожидаемая папка содержит сегмент «дубли» (не целевая папка УНФ)."""
     return any(seg.lower() == DUP_FOLDER_SEGMENT for seg in expect.split("/")) or \
@@ -540,7 +557,12 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             if kind == "файл не на своём месте" and code and expect \
                     and not _is_dup_folder(expect) and _count_codes(fname) <= 1:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
-                plan.add(OP_MOVE, str(src), str(dst), code=code)
+                if _path_too_long(dst, archive_root):
+                    plan.skipped.append((kind, str(src),
+                        "целевой путь после переноса превысит предел — файл недоступен на диске "
+                        "(ручное решение)"))
+                else:
+                    plan.add(OP_MOVE, str(src), str(dst), code=code)
             # полный путь слишком длинный — сокращаем хвост имени (папка фиксирована),
             # сохраняя код НФ и расширение, чтобы полный путь влез в предел (ТЗ 4.4).
             elif kind == "полный путь слишком длинный":
@@ -582,10 +604,19 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                 name = node_name(code)
                 if name:
                     ext = os.path.splitext(fname)[1]
-                    new_name = f"{code} {name}{ext}"
-                    dst = src.parent / new_name
+                    full_name = f"{code} {name}{ext}"
+                    dst = src.parent / full_name
                     if dst != src:
-                        plan.add(OP_RENAME, str(src), str(dst), code=code)
+                        # Защита от отката намеренного сокращения длинного пути (ТЗ 4.4):
+                        # если полное имя из УНФ делает путь длиннее предела, имя было
+                        # сокращено вынужденно — возвращать его нельзя (файл станет
+                        # недоступен на диске). Откладываем на ручное решение.
+                        if _path_too_long(dst, archive_root):
+                            plan.skipped.append((kind, str(src),
+                                "полное имя из УНФ не помещается в предел пути — сокращение "
+                                "было намеренным, откат опасен (ручное решение)"))
+                        else:
+                            plan.add(OP_RENAME, str(src), str(dst), code=code)
 
     # --- Лист «Дубли по коду» ---
     if "Дубли по коду" in wb.sheetnames:
@@ -694,6 +725,10 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, help="корень действующего архива")
     parser.add_argument("--unf", type=Path, help="путь к выгрузке УНФ (Структура.xlsx)")
     parser.add_argument("--apply", action="store_true", help="применить план")
+    parser.add_argument("--inbox", type=Path, default=INBOX_ROOT,
+                        help="каталог входящих «Номенклатурщик» (источник новых архивов КД)")
+    parser.add_argument("--plan-inbox", action="store_true",
+                        help="построить план раскладки архивов из входящих (без применения)")
     args = parser.parse_args()
 
     if args.plan:
@@ -708,9 +743,38 @@ if __name__ == "__main__":
         print(f"Сформирован план: {len(plan)} операций.")
         for it in plan.items:
             print("  ", it[0], "|", it[1], "->", it[2], (f"| {it[3]}" if it[3] else ""))
-        for reason, path in plan.skipped:
-            print(f"  ! ПРОПУЩЕНО: {reason}" + (f"  [{path}]" if path else ""))
+        for sk in plan.skipped:
+            reason = sk[0]
+            path = sk[1] if len(sk) > 1 else ""
+            detail = sk[2] if len(sk) > 2 else ""
+            line = f"  ! ПРОПУЩЕНО: {detail or reason}"
+            if path:
+                line += f"  [{path}]"
+            print(line)
         print("План НЕ применялся (для применения нужен --apply и пароль).")
+        sys.exit(0)
+
+    # --- План раскладки входящих «Номенклатурщик» (--plan-inbox). Только чтение. ---
+    if args.plan_inbox:
+        if not args.root:
+            print("Укажите --root (корень действующего архива) для плана входящих.")
+            sys.exit(1)
+        from kd_inbox import build_inbox_plan
+        from kd_unf import read_unf
+        tree = read_unf(args.unf or UNF_REPORT)
+        inbox = Path(args.inbox)
+        print(f"Каталог входящих: {inbox}")
+        if not inbox.exists():
+            print(f"Ошибка: каталог входящих не найден: {inbox}")
+            sys.exit(1)
+        plan_items, unresolved = build_inbox_plan(inbox, Path(args.root), tree)
+        print(f"План раскладки входящих: {len(plan_items)} операций переноса.")
+        for op in plan_items:
+            print("  ", op[0], "|", op[1], "->", op[2], (f"| {op[3]}" if op[3] else ""))
+        print(f"Нераспознанных (остаются во входящих): {len(unresolved)}")
+        for u in unresolved:
+            print(f"  ! {u.name}: {u.reason}")
+        print("План НЕ применён (для применения подайте план через --apply и пароль).")
         sys.exit(0)
 
     # --- Применение плана (--apply). Меняет диск: требуется пароль-дата. ---

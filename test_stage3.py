@@ -286,6 +286,46 @@ class BuildPlanTests(unittest.TestCase):
         full_len = len(str(group_dir)) + 1 + len(folder_name) + 1 + len(new_name)
         self.assertLessEqual(full_len, MAX_FILE_PATH, f"путь {full_len} > {MAX_FILE_PATH}: {new_name}")
 
+    def test_no_rollback_of_shortened_long_path(self):
+        """Файл с намеренно сокращённым именем (путь до него длинный) НЕ переименовывается
+        обратно в полное имя из УНФ, если это снова делает путь длиннее предела."""
+        from kd_common import MAX_FILE_PATH
+        d = Path(tempfile.mkdtemp())
+        group_dir = Path(tempfile.mkdtemp())
+        # очень длинная папка — путь почти у предела
+        folder_name = "Д" * 200
+        sub = group_dir / folder_name
+        sub.mkdir(parents=True)
+        # текущее имя уже сокращено (короткое), путь влезает
+        cur = sub / "НФ-00029725 Вешалка.rar"
+        cur.write_bytes(b"x")
+        # полное имя из УНФ — длинное, из-за длинной папки путь снова превысит лимит
+        p = group_dir / "report.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Файлы"
+        ws.append(["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код",
+                   "Ожидаемая папка", "Подробности", "Рекомендация", "Размер КБ", "Изменён"])
+        ws.append(["предупреждение", "название в имени файла отличается от УНФ",
+                   cur.name, folder_name, "совпадает", "НФ-00029725", "",
+                   "имя отличается", "переименовать", 1, "2026-01-01 10:00"])
+        wb.save(p)
+        db = Db(d / "log.db")
+        class N:
+            def __init__(s, code, name, parent=None, is_group=True):
+                s.code=code; s.name=name; s.parent=parent; s.is_group=is_group
+        r = N("root", "Root")
+        long_unf_name = "Вешалка 3 крючка настенная с очень длинным полным наименованием изделия которое не помещается"
+        it = N("НФ-00029725", long_unf_name, "root", False)
+        class Tree: pass
+        tree = Tree(); tree.nodes = {r.code: r, it.code: it}; r.parent = None
+        plan = build_plan_from_report(str(p), group_dir, tree)
+        renames = [q for q in plan.items if q[0] == OP_RENAME]
+        self.assertEqual(len(renames), 0, f"не должно быть переименования-отката: {renames}")
+        # файл ушёл в skip с пометкой про намеренное сокращение
+        joined = " ".join(str(t) for t in plan.skipped)
+        self.assertIn("полное имя из УНФ не помещается", joined)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
