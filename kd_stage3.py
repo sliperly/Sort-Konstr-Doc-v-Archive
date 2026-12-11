@@ -788,6 +788,12 @@ if __name__ == "__main__":
         if not args.root:
             print("Укажите --root (корень действующего архива) для применения входящих.")
             sys.exit(1)
+        import datetime
+        today = datetime.date.today().strftime("%Y%m%d")
+        pwd = input(f"Введите пароль (дата ГГГГММДД, сегодня {today}): ").strip()
+        if pwd != today:
+            print("Пароль неверен. Работают только автотесты и справка.")
+            sys.exit(1)
         from kd_inbox import build_inbox_plan
         from kd_unf import read_unf
         tree = read_unf(args.unf or UNF_REPORT)
