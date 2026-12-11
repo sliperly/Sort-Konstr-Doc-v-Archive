@@ -729,6 +729,8 @@ if __name__ == "__main__":
                         help="каталог входящих «Номенклатурщик» (источник новых архивов КД)")
     parser.add_argument("--plan-inbox", action="store_true",
                         help="построить план раскладки архивов из входящих (без применения)")
+    parser.add_argument("--apply-inbox", action="store_true",
+                        help="применить план раскладки архивов из входящих (перемещает файлы)")
     args = parser.parse_args()
 
     if args.plan:
@@ -768,13 +770,58 @@ if __name__ == "__main__":
             print(f"Ошибка: каталог входящих не найден: {inbox}")
             sys.exit(1)
         plan_items, unresolved = build_inbox_plan(inbox, Path(args.root), tree)
+        from kd_match import find_codes
         print(f"План раскладки входящих: {len(plan_items)} операций переноса.")
         for op in plan_items:
-            print("  ", op[0], "|", op[1], "->", op[2], (f"| {op[3]}" if op[3] else ""))
+            src_name = str(op[1]).split("\\")[-1].split("/")[-1]
+            codes = [c for c, _w in find_codes(src_name)]
+            print("  ", op[0], "|", op[1], "->", op[2],
+                  (f"| {op[3]}" if op[3] else ""), f"| кодов в имени: {len(codes)}")
         print(f"Нераспознанных (остаются во входящих): {len(unresolved)}")
         for u in unresolved:
             print(f"  ! {u.name}: {u.reason}")
         print("План НЕ применён (для применения подайте план через --apply и пароль).")
+        sys.exit(0)
+
+    # --- Применение плана раскладки входящих (--apply-inbox). Меняет диск: пароль-дата. ---
+    if args.apply_inbox:
+        if not args.root:
+            print("Укажите --root (корень действующего архива) для применения входящих.")
+            sys.exit(1)
+        from kd_inbox import build_inbox_plan
+        from kd_unf import read_unf
+        tree = read_unf(args.unf or UNF_REPORT)
+        inbox = Path(args.inbox)
+        print(f"Каталог входящих: {inbox}")
+        if not inbox.exists():
+            print(f"Ошибка: каталог входящих не найден: {inbox}")
+            sys.exit(1)
+        plan_items, unresolved = build_inbox_plan(inbox, Path(args.root), tree)
+        if len(plan_items) == 0:
+            print("План пуст: нечего переносить (все архивы уже в Плане, либо остались нераспознанные).")
+        root = Path(args.root)
+        retired_root = root.parent / "Исключенная номенклатура"
+        db = Db(root.parent / "stage3_inbox.db")
+        plan = Plan(db)
+        for it in plan_items:
+            plan.add(*it)
+        print(f"План входящих для применения: {len(plan)} операций переноса.")
+        for op in plan.items:
+            print("  ", op[0], "|", op[1], "->", op[2], (f"| {op[3]}" if op[3] else ""))
+        print(f"Нераспознанных (остаются во входящих): {len(unresolved)}")
+        for u in unresolved:
+            print(f"  ! {u.name}: {u.reason}")
+        print(f"Корень исключённой: {retired_root}")
+        stats = apply_plan(db, plan, confirm=True, retired_root=retired_root)
+        print("Готово.")
+        print(f"  спланировано: {stats['planned']}")
+        print(f"  выполнено:   {stats['done']}")
+        print(f"  ошибок:      {stats['errors']}")
+        print(f"  конфликтов:  {stats['conflicts']}")
+        print(f"  в исключённую: {stats['to_retired']}")
+        if stats["errors"]:
+            print("Есть ошибки/конфликты — см. журнал stage3_inbox.db.")
+            sys.exit(2)
         sys.exit(0)
 
     # --- Применение плана (--apply). Меняет диск: требуется пароль-дата. ---
