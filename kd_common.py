@@ -48,7 +48,26 @@ MAX_FOLDER_NAME = 100     # длиннее — предупреждение о �
 MAX_ITEM_NAME = 150       # длиннее — предупреждение о длинном названии изделия
 MAX_FOLDER_PATH = 200     # путь папки вместе с корнем архива; длиннее — предупреждение
 MAX_FILE_PATH = 259       # полный путь файла; классический предел Windows (MAX_PATH = 260 с завершающим символом)
+LONG_PATHS_LIMIT = 32767  # предел «очень длинных путей» Windows (\\?\UNC\... и LongPathsEnabled=1)
 FILE_NAME_OVERHEAD = 18   # «НФ-00000000 » + расширение (например, «.7z»)
+
+
+def long_paths_enabled() -> bool:
+    """True, если в Windows включён режим длинных путей (LongPathsEnabled=1).
+
+    При включённом режиме классический предел MAX_PATH (260) снимается для локальных
+    и сетевых путей: файлы длиннее 259 символов по-прежнему доступны из Проводника,
+    поэтому помечать их как «полный путь слишком длинный» не нужно. На не-Windows
+    (где нет реестра) считаем длинные пути разрешёнными.
+    """
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                            r"SYSTEM\CurrentControlSet\Control\FileSystem") as k:
+            v, _ = winreg.QueryValueEx(k, "LongPathsEnabled")
+            return bool(v)
+    except Exception:
+        return True  # не Windows или ключ не читается — длинных ограничений нет смысла применять
 
 # Темы для раздела «Известные случаи» (названия групп, проверяются на любое написание
 # латиницей/кириллицей). Добавляйте свои.

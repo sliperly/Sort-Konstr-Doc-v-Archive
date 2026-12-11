@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 from kd_inbox import build_inbox_plan
 from kd_stage3 import OP_MOVE
@@ -98,14 +99,30 @@ class InboxPlanTests(unittest.TestCase):
         self.assertEqual(len(unresolved), 0)
 
     def test_two_codes_in_name_stays(self):
-        """Архив с двумя кодами НФ в имени -> не переносится (на ручное решение)."""
+        """Архив с двумя кодами НФ в имени -> отправляется в корзину «Ошибки» (не раскладывается)."""
         inbox = Path(tempfile.mkdtemp())
         archive_root = Path(tempfile.mkdtemp())
         (inbox / "НФ-00000002 НФ-00000003 Двойной.7z").write_bytes(b"x")
         plans, unresolved = build_inbox_plan(inbox, archive_root, self._tree())
+        # двухкодовый не раскладывается: остаётся в нераспознанных, но план переноса в Ошибки есть
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(len(unresolved), 0)
+        # целевая папка переноса — «Ошибки» в корне входящих
+        dst = plans[0][2]
+        self.assertTrue(str(Path(dst)).replace("\\", "/").endswith("/Ошибки/НФ-00000002 НФ-00000003 Двойной.7z"))
+
+    def test_errors_folder_not_processed(self):
+        """Файлы из папки «Ошибки» во входящих не раскладываются (корзина для неразобранного)."""
+        inbox = Path(tempfile.mkdtemp())
+        archive_root = Path(tempfile.mkdtemp())
+        err = inbox / "Ошибки"
+        err.mkdir()
+        # даже с кодом в имени — не переносится, остаётся в «Ошибки»
+        (err / "НФ-00000002 Стол.rar").write_bytes(b"x")
+        plans, unresolved = build_inbox_plan(inbox, archive_root, self._tree())
         self.assertEqual(len(plans), 0)
         self.assertEqual(len(unresolved), 1)
-        self.assertIn("несколько кодов", unresolved[0].reason)
+        self.assertIn("Ошибки", unresolved[0].reason)
 
     def test_long_path_name_shortened(self):
         """Архив с кодом, но целевой путь >259 (длинный корень) -> имя сокращается, файл переносится."""
@@ -116,7 +133,8 @@ class InboxPlanTests(unittest.TestCase):
         long_name = "НФ-00000002 " + "полка очень длинное название для проверки сокращения при переносе " * 3 + ".7z"
         src = inbox / long_name
         src.write_bytes(b"x")
-        plans, unresolved = build_inbox_plan(inbox, long_root, self._tree())
+        with patch("kd_stage3.long_paths_enabled", return_value=False):
+            plans, unresolved = build_inbox_plan(inbox, long_root, self._tree())
         # должен быть перенос (не нераспознанный) с сокращённым именем
         self.assertEqual(len(unresolved), 0, f"ожидали 0 нераспознанных, получили: {unresolved}")
         self.assertEqual(len(plans), 1)

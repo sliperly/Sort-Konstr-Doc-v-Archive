@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 
 from kd_names import diff_chars, has_unsafe_chars, loose_key, visual_key, win_key
 from kd_unf import ERR, INFO, WARN
-from kd_common import MAX_FILE_PATH
+from kd_common import MAX_FILE_PATH, long_paths_enabled
 
 ROOT = ""   # условный «родитель» верхних групп: сам корень архива
 ROOT_LABEL = "(корень архива)"
@@ -461,12 +461,14 @@ def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=N
         folder_status = finfo.status if finfo else ("корень архива" if not f.folder else "")
 
         # Длина полного пути файла (корень + подпапка + имя). Предел 255 (ТЗ 4.4).
+        # Если в системе включён режим длинных путей (LongPathsEnabled=1), классический
+        # лимит 260 не действует — такие файлы доступны из Проводника, предупреждение не ставим.
         full_len = root_len
         if full_len:
             if f.folder:
                 full_len += 1 + len(f.folder)
             full_len += 1 + len(f.name)
-            if full_len > MAX_FILE_PATH:
+            if not long_paths_enabled() and full_len > MAX_FILE_PATH:
                 findings.append(FileFinding(
                     "полный путь слишком длинный", WARN, f, (), "", folder_status,
                     f"полный путь файла {full_len} символов при пределе {MAX_FILE_PATH}; "

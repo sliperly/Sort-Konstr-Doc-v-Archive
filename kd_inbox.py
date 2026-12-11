@@ -68,13 +68,24 @@ def build_inbox_plan(inbox: Path, archive_root: Path, tree, texts=None):
             unresolved.append(InboxFinding(f.name, "не архивное расширение", None))
             continue
 
+        # Подпапка «Ошибки» во входящих — корзина для неразобранного: сюда конструкторы
+        # будут складывать всё, что не удалось обработать автоматически. Такую папку не
+        # раскладываем и не переносим — файлы остаются в ней на ручную разборку.
+        if f.folder and f.folder.split("/")[0] == "Ошибки":
+            unresolved.append(InboxFinding(f.name, "папка «Ошибки» — на ручную разборку", None))
+            continue
+
         code = ""
         # 1) код НФ в имени файла
         codes = [c for c, _written in find_codes(f.name)]
         if len(codes) == 1:
             code = codes[0]
         elif len(codes) > 1:
-            unresolved.append(InboxFinding(f.name, "несколько кодов НФ в имени", None))
+            # Несколько кодов НФ в имени — однозначно разложить нельзя. Такой архив
+            # отправляется в корзину «Ошибки» входящих (на ручную разборку конструкторов).
+            dst = Path(inbox) / "Ошибки" / f.name
+            plan_items.append((OP_MOVE, str(Path(inbox) / f.name), str(dst),
+                               "|".join(codes), f.size, None))
             continue
 
         # 2) нет кода в имени — ищем по артикулу в имени файла (точное совпадение с УНФ)

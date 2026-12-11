@@ -6,6 +6,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kd_disk import scan_archive
 from kd_match import (ROOT, ROOT_LABEL, STATUS_AMBIG, STATUS_CHARS, STATUS_INSIDE, STATUS_NONE, STATUS_OK,
@@ -222,8 +223,9 @@ class FileTests(Base):
         mm = _g(tree, scope)
         exp = build_expected(tree, scope, rc, mm)
         info, _c, _miss = analyze_folders(scan.folders, scan.files, exp)
-        findings, _stats, _by = classify_files(scan.files, tree, scope, rc, exp, info, NameSuggester(scope), root=root)
-        kinds = {fn.kind for fn in findings}
+        with patch("kd_match.long_paths_enabled", return_value=False):
+            findings, _stats, _by = classify_files(scan.files, tree, scope, rc, exp, info, NameSuggester(scope), root=root)
+            kinds = {fn.kind for fn in findings}
         self.assertIn("не архивное расширение", kinds)
         self.assertIn("полный путь слишком длинный", kinds)
         self.assertEqual(len(find_codes("XНФ-00001234")), 0)      # буква перед НФ

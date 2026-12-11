@@ -7,6 +7,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from kd_stage3 import (OP_FOLDER_RENAME, OP_MOVE, OP_RENAME, OP_TO_RETIRED, Db, Plan,
                        apply_plan, article_from_name, build_plan_from_report,
@@ -319,7 +320,8 @@ class BuildPlanTests(unittest.TestCase):
         it = N("НФ-00029725", long_unf_name, "root", False)
         class Tree: pass
         tree = Tree(); tree.nodes = {r.code: r, it.code: it}; r.parent = None
-        plan = build_plan_from_report(str(p), group_dir, tree)
+        with patch("kd_stage3.long_paths_enabled", return_value=False):
+            plan = build_plan_from_report(str(p), group_dir, tree)
         renames = [q for q in plan.items if q[0] == OP_RENAME]
         self.assertEqual(len(renames), 0, f"не должно быть переименования-отката: {renames}")
         # файл ушёл в skip с пометкой про намеренное сокращение

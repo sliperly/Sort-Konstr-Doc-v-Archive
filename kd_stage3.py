@@ -23,7 +23,7 @@
 import sqlite3
 from pathlib import Path
 
-from kd_common import INBOX_ROOT, MAX_FILE_PATH, UNF_REPORT
+from kd_common import INBOX_ROOT, MAX_FILE_PATH, UNF_REPORT, long_paths_enabled
 
 # Признак вывода из обращения: имя начинается с одного или нескольких `!` и/или `X`/`x`.
 # Кириллическая Х и латинская X, любой регистр, в любых сочетаниях с `!` перед основным текстом.
@@ -484,7 +484,11 @@ def _path_too_long(dst: Path, archive_root: Path) -> bool:
     Защита от создания недоступных на диске путей (ТЗ 4.4): приложение не должно
     переименованием/переносом порождать файл с путём длиннее предела, т.к. такой
     файл нельзя открыть средствами Windows. Путь = корень + папка + имя.
+    Если в системе включён режим длинных путей (LongPathsEnabled=1), классический
+    предел 260 не действует — длинные пути доступны, и «слишком длинные» не считаем.
     """
+    if long_paths_enabled():
+        return False
     root_s = str(archive_root)
     full = str(dst)
     if full.startswith(root_s):
@@ -807,7 +811,7 @@ if __name__ == "__main__":
             print("План пуст: нечего переносить (все архивы уже в Плане, либо остались нераспознанные).")
         root = Path(args.root)
         retired_root = root.parent / "Исключенная номенклатура"
-        db = Db(root.parent / "stage3_inbox.db")
+        db = Db(root / "stage3_inbox.db")
         plan = Plan(db)
         for it in plan_items:
             plan.add(*it)
