@@ -354,8 +354,10 @@ def article_from_basename(basename: str) -> str:
     token = re.split(r"\s", stem)[0]
     if not token:
         return ""
-    # артикул заканчивается номером счёта: <цифры>.<две цифры>.<три цифры>
-    if not re.search(r"(?:\.|-)\d+\.\d\d\.\d\d\d$", token):
+    # артикул заканчивается номером счёта: <цифры>.<две цифры>.<три цифры> (01.00.000)
+    # или сокращённым <цифры>.<три цифры> (00.000 у деталей/сборок RST и др.)
+    if not re.search(r"(?:\.|-)\d+\.\d\d\.\d\d\d$", token) and \
+       not re.search(r"(?:\.|-)\d+\.\d{3}$", token):
         return ""
     return token.lstrip("!XxХх")
 

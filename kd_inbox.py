@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from kd_disk import DiskFile, scan_archive
-from kd_match import find_codes, detect_code_inside_archive
+from kd_match import (find_codes, detect_code_inside_archive,
+                      article_from_basename, find_code_by_article_in_tree)
 
 
 # Признак, что файл является архивом КД (по расширению). Входящий каталог
@@ -76,7 +77,15 @@ def build_inbox_plan(inbox: Path, archive_root: Path, tree, texts=None):
             unresolved.append(InboxFinding(f.name, "несколько кодов НФ в имени", None))
             continue
 
-        # 2) нет кода в имени — ищем по артикулу внутри архива (точное совпадение)
+        # 2) нет кода в имени — ищем по артикулу в имени файла (точное совпадение с УНФ)
+        if not code:
+            art = article_from_basename(f.name)
+            if art:
+                by_art = find_code_by_article_in_tree(art, tree)
+                if by_art:
+                    code = by_art
+
+        # 3) нет кода и артикула в имени — ищем артикул внутри архива (точное совпадение)
         if not code:
             inner = detect_code_inside_archive(f, inbox, tree)
             if inner:
@@ -93,14 +102,23 @@ def build_inbox_plan(inbox: Path, archive_root: Path, tree, texts=None):
                                            [(None, code, None)]))
             continue
         src = Path(inbox) / f.folder / f.name if f.folder else Path(inbox) / f.name
-        dst = Path(archive_root) / "/".join(parts) / f.name
+        folder_path = "/".join(parts) if parts else ""
+        dst = Path(archive_root) / folder_path / f.name if folder_path else Path(archive_root) / f.name
         # Защита: если перенос в целевую папку сделает путь недоступным (>259) —
-        # не переносим, файл остаётся во входящих на ручное решение (ТЗ 4.4).
-        from kd_stage3 import _path_too_long
+        # сокращаем имя файла (сохраняя НФ-код, начало имени и расширение), ТЗ 4.4.
+        from kd_stage3 import _path_too_long, _shorten_name
         if _path_too_long(dst, Path(archive_root)):
-            unresolved.append(InboxFinding(
-                f.name, "целевая папка слишком глубокая — путь после переноса превысит предел",
-                [(None, code, None)]))
+            short_name = _shorten_name(f.name, Path(archive_root),
+                                       folder_path.replace("/", "\\"))
+            short_dst = Path(archive_root) / folder_path / short_name if folder_path \
+                else Path(archive_root) / short_name
+            if _path_too_long(short_dst, Path(archive_root)):
+                unresolved.append(InboxFinding(
+                    f.name, "целевая папка слишком глубокая — путь после переноса превысит предел",
+                    [(None, code, None)]))
+                continue
+            # переименовываем при переносе: источник -> цель с сокращённым именем
+            plan_items.append((OP_MOVE, str(src), str(short_dst), code, f.size, None))
             continue
         plan_items.append((OP_MOVE, str(src), str(dst), code, f.size, None))
 

@@ -85,6 +85,47 @@ class InboxPlanTests(unittest.TestCase):
         self.assertEqual(len(unresolved), 1)
         self.assertIn("не архив", unresolved[0].reason)
 
+    def test_plan_by_article_in_name(self):
+        """Архив без кода НФ, но с артикулом в имени файла -> распознаётся по артикулу из имени."""
+        inbox = Path(tempfile.mkdtemp())
+        archive_root = Path(tempfile.mkdtemp())
+        f = inbox / "СС-1.0х0.7х0.85-01.00.000 _ Стол кондитерский.7z"
+        f.write_bytes(b"x")   # не действительный архив, но артикул берётся из имени (архив не открывается)
+        plans, unresolved = build_inbox_plan(inbox, archive_root, self._tree())
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0][3], "НФ-00000002")
+        self.assertEqual(Path(plans[0][2]).parent.name, "Столы")
+        self.assertEqual(len(unresolved), 0)
+
+    def test_two_codes_in_name_stays(self):
+        """Архив с двумя кодами НФ в имени -> не переносится (на ручное решение)."""
+        inbox = Path(tempfile.mkdtemp())
+        archive_root = Path(tempfile.mkdtemp())
+        (inbox / "НФ-00000002 НФ-00000003 Двойной.7z").write_bytes(b"x")
+        plans, unresolved = build_inbox_plan(inbox, archive_root, self._tree())
+        self.assertEqual(len(plans), 0)
+        self.assertEqual(len(unresolved), 1)
+        self.assertIn("несколько кодов", unresolved[0].reason)
+
+    def test_long_path_name_shortened(self):
+        """Архив с кодом, но целевой путь >259 (длинный корень) -> имя сокращается, файл переносится."""
+        inbox = Path(tempfile.mkdtemp())
+        # корень архива с длинным путём: build_inbox_plan считает dst под этим корнем,
+        # целевая папка «Столы» + длинное имя дадут >259. Сам файл создаём в коротком inbox.
+        long_root = Path(r"C:\\" + "Д" * 180)  # ~182 символа корень, не создаётся на диске (dry-run)
+        long_name = "НФ-00000002 " + "полка очень длинное название для проверки сокращения при переносе " * 3 + ".7z"
+        src = inbox / long_name
+        src.write_bytes(b"x")
+        plans, unresolved = build_inbox_plan(inbox, long_root, self._tree())
+        # должен быть перенос (не нераспознанный) с сокращённым именем
+        self.assertEqual(len(unresolved), 0, f"ожидали 0 нераспознанных, получили: {unresolved}")
+        self.assertEqual(len(plans), 1)
+        # переносимый файл должен быть короче исходного и не превышать предел
+        dst_name = Path(plans[0][2]).name
+        self.assertLess(len(dst_name), len(long_name))
+        full = len(str(long_root)) + 1 + len("Столы") + 1 + len(dst_name)
+        self.assertLessEqual(full, 259)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
