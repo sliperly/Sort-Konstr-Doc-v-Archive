@@ -199,37 +199,27 @@ class FileTests(Base):
         # границы слева: УУНФ не распознаётся, скобка — распознаётся
         self.assertEqual(len(find_codes("УУНФ-00001234")), 0)
 
-    def test_non_archive_and_long_path(self):
-        # Отдельный временный архив с не-архивным файлом и слишком длинным путём.
-        from kd_disk import scan_archive
-        from kd_unf import read_unf as _r
-        from kd_stage1 import build_scope as _s, group_metrics as _g
-        from kd_names import visual_key
+def test_non_archive_detected(self):
+        """Не-архивный файл (PDF) помечается как не-архив; проверка длины пути
+        отключена (см. kd_stage3 «МЕХАНИЗМ ... ОТКЛЮЧЁН»), поэтому её здесь нет."""
         root = build_archive()
         # не-архивный файл
         (root / "Лишняя папка" / "note.pdf").write_text("p")
-        # файл с длинным путём
-        deep = root / "Столы" / "Со светом"
-        deep.mkdir(parents=True, exist_ok=True)
-        long_name = "НФ-00000105 " + "д" * 240 + ".7z"
-        (deep / long_name).write_text("x")
         scan = scan_archive(root)
         # не-архив помечен
         pdf = [f for f in scan.files if f.name == "note.pdf"][0]
         self.assertFalse(pdf.is_archive)
-        # длинный путь детектируется через classify_files
         tree = _r(make_report(UNF))
         rc, scope = _s(tree)
         mm = _g(tree, scope)
         exp = build_expected(tree, scope, rc, mm)
         info, _c, _miss = analyze_folders(scan.folders, scan.files, exp)
-        with patch("kd_match.long_paths_enabled", return_value=False):
-            findings, _stats, _by = classify_files(scan.files, tree, scope, rc, exp, info, NameSuggester(scope), root=root)
-            kinds = {fn.kind for fn in findings}
+        findings, _stats, _by = classify_files(scan.files, tree, scope, rc, exp, info, NameSuggester(scope), root=root)
+        kinds = {fn.kind for fn in findings}
         self.assertIn("не архивное расширение", kinds)
-        self.assertIn("полный путь слишком длинный", kinds)
         self.assertEqual(len(find_codes("XНФ-00001234")), 0)      # буква перед НФ
         self.assertEqual(find_codes("(НФ-00001234) Стол")[0][0], "НФ-00001234")
+        # НЕ проверяем «полный путь слишком длинный»: механизм длины пути отключён.
 
 
 if __name__ == "__main__":

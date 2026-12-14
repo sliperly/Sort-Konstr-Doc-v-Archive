@@ -23,7 +23,7 @@
 import sqlite3
 from pathlib import Path
 
-from kd_common import INBOX_ROOT, MAX_FILE_PATH, UNF_REPORT, long_paths_enabled
+from kd_common import INBOX_ROOT, UNF_REPORT
 
 # Признак вывода из обращения: имя начинается с одного или нескольких `!` и/или `X`/`x`.
 # Кириллическая Х и латинская X, любой регистр, в любых сочетаниях с `!` перед основным текстом.
@@ -432,36 +432,41 @@ def _count_codes(name: str) -> int:
     return len(set(re.findall(r"НФ-\d{8}", name)))
 
 
-def _shorten_name(name: str, root: Path, folder: str, limit: int = MAX_FILE_PATH) -> str:
-    """Отрезает хвост имени файла (stem), чтобы полный путь не превышал limit.
-
-    Путь = root + folder + имя. Папка фиксирована (соответствует структуре УНФ),
-    поэтому сокращается только имя: сохраняются начало имени (в т.ч. код НФ) и
-    расширение, а лишний хвост перед точкой расширения отрезается. Символы в
-    середине имени не трогаются. Возвращает новое имя файла.
-    """
-    import os
-    root_s = str(root)
-    folder_s = folder or ""
-    base_len = len(root_s) + (1 + len(folder_s) if folder_s else 0) + 1
-    stem, ext = _split_ext_of_tail(name)
-    max_stem = limit - base_len - len(ext)
-    if max_stem <= 0 or len(stem) <= max_stem:
-        return name
-    # отрезаем хвост по последнему пробелу внутри допустимой длины, чтобы не
-    # рвать слово и не «приклеивать» код к следующему фрагменту имени
-    cap = stem[:max_stem]
-    cut = cap.rfind(" ")
-    if cut <= 0:
-        cut = max_stem
-    return cap[:cut].rstrip() + ext
-
-
-def _full_path_len(root: Path, folder: str, name: str) -> int:
-    """Длина полного пути root + folder + name (формула из kd_match)."""
-    root_s = str(root)
-    fl = len(folder) if folder else 0
-    return len(root_s) + (1 + fl if fl else 0) + (1 + len(name))
+# ═════════════════════════════════════════════════════════════════════════════
+#  МЕХАНИЗМ СОКРАЩЕНИЯ ИМЕНИ / ОЦЕНКИ ДЛИНЫ ПУТИ — ОТКЛЮЧЁН И ЗАКОММЕНТИРОВАН
+#
+#  ВНИМАНИЕ: этот механизм НЕ работает и НЕ должен использоваться.
+#  Ниже закомментирован весь код, а не «рабочая заглушка». Не раскомментируйте
+#  его по ошибке, приняв за функционал.
+#
+#  Раньше сокращение имени служило обходным манёвром, чтобы ужать полный путь
+#  файла под классический предел Windows (MAX_FILE_PATH=259). Выяснилось, что
+#  длина пути НЕ является существенным ограничителем для построения структуры
+#  папок по структуре 1С УНФ (на рабочих машинах включён режим длинных путей,
+#  LongPathsEnabled=1), поэтому весь механизм оценки длины пути и сокращения
+#  имён больше не актуален.
+#
+#  Следствия для остального кода:
+#    - kd_match.classify_files больше не выдаёт статус «полный путь слишком длинный»;
+#    - kd_inbox.build_inbox_plan переносит архивы без сокращения имени;
+#    - в build_plan_from_report строки вида «полный путь слишком длинный» уходят
+#      в skip («на ручное решение») без сокращения.
+#
+#  Полную историческую реализацию можно восстановить из истории git.
+# ═════════════════════════════════════════════════════════════════════════════
+#   def _shorten_name(name: str, root: Path, folder: str, limit: int = MAX_FILE_PATH) -> str:
+#       """Историческая реализация (отключена): отрезала хвост имени, чтобы полный
+#       путь не превышал limit. Больше не применяется."""
+#       ...
+#
+#   def _full_path_len(root: Path, folder: str, name: str) -> int:
+#       """Длина полного пути root + folder + name (формула из kd_match)."""
+#       ...
+#
+#   def _path_too_long(dst: Path, archive_root: Path) -> bool:
+#       """Историческая реализация (отключена): True, если полный путь до файла dst
+#       превысит предел MAX_FILE_PATH. Больше не применяется."""
+#       ...
 
 
 def _split_ext_of_tail(name: str):
@@ -476,27 +481,6 @@ def _split_ext_of_tail(name: str):
     if " " in tail:
         return name, ""
     return name[:dot], name[dot:]
-
-
-def _path_too_long(dst: Path, archive_root: Path) -> bool:
-    """True, если полный путь до файла dst превысит предел MAX_FILE_PATH.
-
-    Защита от создания недоступных на диске путей (ТЗ 4.4): приложение не должно
-    переименованием/переносом порождать файл с путём длиннее предела, т.к. такой
-    файл нельзя открыть средствами Windows. Путь = корень + папка + имя.
-    Если в системе включён режим длинных путей (LongPathsEnabled=1), классический
-    предел 260 не действует — длинные пути доступны, и «слишком длинные» не считаем.
-    """
-    if long_paths_enabled():
-        return False
-    root_s = str(archive_root)
-    full = str(dst)
-    if full.startswith(root_s):
-        return len(full) > MAX_FILE_PATH
-    # целевой путь не под корнем (стресс-случай) — считаем по формуле как этап 2
-    folder = str(dst.parent)
-    rel = folder[len(root_s):].lstrip("\\/") if folder.startswith(root_s) else ("" if str(dst.parent) in (".", "\\", "/") else folder)
-    return _full_path_len(archive_root, rel, dst.name) > MAX_FILE_PATH
 
 
 def _is_dup_folder(expect: str) -> bool:
@@ -561,40 +545,15 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             if kind == "файл не на своём месте" and code and expect \
                     and not _is_dup_folder(expect) and _count_codes(fname) <= 1:
                 dst = archive_root / expect / fname if expect != "(корень архива)" else archive_root / fname
-                if _path_too_long(dst, archive_root):
-                    plan.skipped.append((kind, str(src),
-                        "целевой путь после переноса превысит предел — файл недоступен на диске "
-                        "(ручное решение)"))
-                else:
-                    plan.add(OP_MOVE, str(src), str(dst), code=code)
-            # полный путь слишком длинный — сокращаем хвост имени (папка фиксирована),
-            # сохраняя код НФ и расширение, чтобы полный путь влез в предел (ТЗ 4.4).
+                plan.add(OP_MOVE, str(src), str(dst), code=code)
+            # «полный путь слишком длинный» — МЕХАНИЗМ ОТКЛЮЧЁН (см. _shorten_name/_path_too_long).
+            # Длина пути не ограничивает создание структуры папок по УНФ; этап 2 этот статус
+            # больше не выдаёт. Если он всё же появится — такие файлы идут на ручное решение,
+            # без какого-либо сокращения или переименования.
             elif kind == "полный путь слишком длинный":
-                # код в колонке может быть пустым (этап 2 не заполняет) — берём из имени файла
-                if not code:
-                    import re as _re
-                    _m = _re.search(r"НФ-\d{8}", fname)
-                    _code = _m.group(0) if _m else ""
-                else:
-                    _code = code
-                # Нет кода — неизвестно, какому изделию принадлежит файл и куда он должен
-                # лежать, значит определить целевое имя/папку нельзя. Сокращать «вслепую»
-                # нельзя (может испортить имя до ручного сопоставления) — оставляем на
-                # ручное решение (пользователь сам распознает код, потом будет сокращение).
-                if not _code:
-                    plan.skipped.append((kind, str(src),
-                        "нет кода НФ (в отчёте и имени) — файл ждёт ручного сопоставления с УНФ, "
-                        "сокращение отложено"))
-                    continue
-                # берем актуальное имя из УНФ по коду, иначе — исходное имя
-                base = node_name(_code) if _code else None
-                base_name = f"{_code} {base}" if (_code and base) else fname
-                new_name = _shorten_name(
-                    base_name if _split_ext_of_tail(base_name)[1] else base_name + _split_ext_of_tail(fname)[1],
-                    archive_root, folder)
-                dst = src.parent / new_name
-                if dst != src:
-                    plan.add(OP_RENAME, str(src), str(dst), code=_code)
+                plan.skipped.append((kind, str(src),
+                    "механизм сокращения длины пути отключён (длина пути не ограничивает "
+                    "структуру); на ручное решение"))
             # переименование на месте по УНФ (имя меняется на «код название»).
             # Охватывает: файлы с «формат» в имени, распознанный внутри архива артикул,
             # «код не в начале имени файла» (код в конце/середине) и «название в имени
@@ -611,16 +570,7 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                     full_name = f"{code} {name}{ext}"
                     dst = src.parent / full_name
                     if dst != src:
-                        # Защита от отката намеренного сокращения длинного пути (ТЗ 4.4):
-                        # если полное имя из УНФ делает путь длиннее предела, имя было
-                        # сокращено вынужденно — возвращать его нельзя (файл станет
-                        # недоступен на диске). Откладываем на ручное решение.
-                        if _path_too_long(dst, archive_root):
-                            plan.skipped.append((kind, str(src),
-                                "полное имя из УНФ не помещается в предел пути — сокращение "
-                                "было намеренным, откат опасен (ручное решение)"))
-                        else:
-                            plan.add(OP_RENAME, str(src), str(dst), code=code)
+                        plan.add(OP_RENAME, str(src), str(dst), code=code)
 
     # --- Лист «Дубли по коду» ---
     if "Дубли по коду" in wb.sheetnames:

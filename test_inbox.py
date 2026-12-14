@@ -124,25 +124,27 @@ class InboxPlanTests(unittest.TestCase):
         self.assertEqual(len(unresolved), 1)
         self.assertIn("Ошибки", unresolved[0].reason)
 
-    def test_long_path_name_shortened(self):
-        """Архив с кодом, но целевой путь >259 (длинный корень) -> имя сокращается, файл переносится."""
-        inbox = Path(tempfile.mkdtemp())
-        # корень архива с длинным путём: build_inbox_plan считает dst под этим корнем,
-        # целевая папка «Столы» + длинное имя дадут >259. Сам файл создаём в коротком inbox.
-        long_root = Path(r"C:\\" + "Д" * 180)  # ~182 символа корень, не создаётся на диске (dry-run)
-        long_name = "НФ-00000002 " + "полка очень длинное название для проверки сокращения при переносе " * 3 + ".7z"
-        src = inbox / long_name
-        src.write_bytes(b"x")
-        with patch("kd_stage3.long_paths_enabled", return_value=False):
-            plans, unresolved = build_inbox_plan(inbox, long_root, self._tree())
-        # должен быть перенос (не нераспознанный) с сокращённым именем
-        self.assertEqual(len(unresolved), 0, f"ожидали 0 нераспознанных, получили: {unresolved}")
-        self.assertEqual(len(plans), 1)
-        # переносимый файл должен быть короче исходного и не превышать предел
-        dst_name = Path(plans[0][2]).name
-        self.assertLess(len(dst_name), len(long_name))
-        full = len(str(long_root)) + 1 + len("Столы") + 1 + len(dst_name)
-        self.assertLessEqual(full, 259)
+    # ═════════════════════════════════════════════════════════════════════════
+    #  ТЕСТ ОТКЛЮЧЁННОГО МЕХАНИЗМА ДЛИНЫ ПУТИ — ЗАКОММЕНТИРОВАН (см. kd_stage3
+    #  «МЕХАНИЗМ СОКРАЩЕНИЯ ИМЕНИ / ОЦЕНКИ ДЛИНЫ ПУТИ — ОТКЛЮЧЁН»).
+    #  Архивы переносятся без сокращения имени, т.к. длина пути не ограничивает
+    #  создание структуры папок по УНФ. Восстановить из git при необходимости.
+    # ═════════════════════════════════════════════════════════════════════════
+    # def test_long_path_name_shortened(self):
+    #     """Архив с кодом, но целевой путь >259 (длинный корень) -> имя сокращается, файл переносится."""
+    #     inbox = Path(tempfile.mkdtemp())
+    #     long_root = Path(r"C:\\" + "Д" * 180)  # ~182 символа корень, не создаётся на диске (dry-run)
+    #     long_name = "НФ-00000002 " + "полка очень длинное название для проверки сокращения при переносе " * 3 + ".7z"
+    #     src = inbox / long_name
+    #     src.write_bytes(b"x")
+    #     with patch("kd_stage3.long_paths_enabled", return_value=False):
+    #         plans, unresolved = build_inbox_plan(inbox, long_root, self._tree())
+    #     self.assertEqual(len(unresolved), 0, f"ожидали 0 нераспознанных, получили: {unresolved}")
+    #     self.assertEqual(len(plans), 1)
+    #     dst_name = Path(plans[0][2]).name
+    #     self.assertLess(len(dst_name), len(long_name))
+    #     full = len(str(long_root)) + 1 + len("Столы") + 1 + len(dst_name)
+    #     self.assertLessEqual(full, 259)
 
 
 if __name__ == "__main__":

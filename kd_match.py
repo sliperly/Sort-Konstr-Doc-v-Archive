@@ -460,19 +460,11 @@ def classify_files(files, tree, scope, root_codes, exp, folder_info, suggester=N
         finfo = folder_info.get(f.folder) if f.folder else None
         folder_status = finfo.status if finfo else ("корень архива" if not f.folder else "")
 
-        # Длина полного пути файла (корень + подпапка + имя). Предел 255 (ТЗ 4.4).
-        # Если в системе включён режим длинных путей (LongPathsEnabled=1), классический
-        # лимит 260 не действует — такие файлы доступны из Проводника, предупреждение не ставим.
-        full_len = root_len
-        if full_len:
-            if f.folder:
-                full_len += 1 + len(f.folder)
-            full_len += 1 + len(f.name)
-            if not long_paths_enabled() and full_len > MAX_FILE_PATH:
-                findings.append(FileFinding(
-                    "полный путь слишком длинный", WARN, f, (), "", folder_status,
-                    f"полный путь файла {full_len} символов при пределе {MAX_FILE_PATH}; "
-                    f"такой файл нельзя открыть из Проводника", "сократить длину пути (имя или папку)"))
+        # Длина полного пути файла (корень + подпапка + имя) — МЕХАНИЗМ ОТКЛЮЧЁН.
+        # Классический предел 260/259 больше не применяется: в системе включён режим
+        # длинных путей (LongPathsEnabled=1), и длина пути не ограничивает создание
+        # структуры папок по УНФ. Статус «полный путь слишком длинный» не выдаём.
+        # (Исторический блок вычисления пути и предупреждение убраны — см. git.)
 
         for canonical, raw in found:
             by_code[canonical].append(f)

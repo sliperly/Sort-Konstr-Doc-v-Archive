@@ -115,22 +115,9 @@ def build_inbox_plan(inbox: Path, archive_root: Path, tree, texts=None):
         src = Path(inbox) / f.folder / f.name if f.folder else Path(inbox) / f.name
         folder_path = "/".join(parts) if parts else ""
         dst = Path(archive_root) / folder_path / f.name if folder_path else Path(archive_root) / f.name
-        # Защита: если перенос в целевую папку сделает путь недоступным (>259) —
-        # сокращаем имя файла (сохраняя НФ-код, начало имени и расширение), ТЗ 4.4.
-        from kd_stage3 import _path_too_long, _shorten_name
-        if _path_too_long(dst, Path(archive_root)):
-            short_name = _shorten_name(f.name, Path(archive_root),
-                                       folder_path.replace("/", "\\"))
-            short_dst = Path(archive_root) / folder_path / short_name if folder_path \
-                else Path(archive_root) / short_name
-            if _path_too_long(short_dst, Path(archive_root)):
-                unresolved.append(InboxFinding(
-                    f.name, "целевая папка слишком глубокая — путь после переноса превысит предел",
-                    [(None, code, None)]))
-                continue
-            # переименовываем при переносе: источник -> цель с сокращённым именем
-            plan_items.append((OP_MOVE, str(src), str(short_dst), code, f.size, None))
-            continue
+        # МЕХАНИЗМ СОКРАЩЕНИЯ ДЛИНЫ ПУТИ ОТКЛЮЧЁН (см. kd_stage3._shorten_name/
+        # _path_too_long): длина пути не ограничивает создание структуры папок по УНФ,
+        # поэтому переносим файл как есть, без сокращения имени.
         plan_items.append((OP_MOVE, str(src), str(dst), code, f.size, None))
 
     return plan_items, unresolved
