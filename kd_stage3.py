@@ -267,8 +267,24 @@ def apply_plan(db: Db, plan: Plan, confirm: bool = False, retired_root: Path = N
 
     # Порядок применения: сначала переносы, потом исключения, потом переименования папок,
     # чтобы переносимый файл не натыкался на ещё не убранный дубль.
-    order = {OP_MOVE: 0, OP_RENAME: 0, OP_TO_RETIRED: 1, OP_FOLDER_RENAME: 2, OP_MERGE_FOLDER: 2, OP_DELETE_FOLDER: 2}
-    items = sorted(plan.items, key=lambda it: order.get(it[0], 3))
+    # Порядок применения: сначала вывод в Исключённую и переносы (дубли/не на месте),
+    # потом переименования и работа с папками. Так уходящий в Исключённую файл
+    # (или переносимый «не на своём месте») не мешает последующему переименованию
+    # одноимённого сохраняемого файла в «Готовой».
+    order = {OP_TO_RETIRED: 0, OP_MOVE: 0, OP_RENAME: 1, OP_FOLDER_RENAME: 2, OP_MERGE_FOLDER: 2, OP_DELETE_FOLDER: 2}
+
+    # Внутри одного типа операции переносим несколько вариантов одного и того же изделия
+    # (одинаковый код) в хронологическом порядке: сначала самый старый файл, потом новее.
+    # Это защищает от того, что старую версию перенесём после новой и она накроет её при
+    # совпадении имён/переносе по дате. Для разных кодов порядок неважен.
+    def _apply_key(it):
+        op_type, src, dst, code, size, sha = it
+        try:
+            mt = _file_mtime(Path(src))
+        except Exception:
+            mt = float("inf")
+        return (order.get(op_type, 3), code or "", mt, str(src))
+    items = sorted(plan.items, key=_apply_key)
 
     if not confirm:
         return stats
@@ -489,6 +505,95 @@ def _is_dup_folder(expect: str) -> bool:
            expect.lower().endswith(DUP_FOLDER_SEGMENT)
 
 
+def _apply_file_choice(plan, choice: str, src: Path, folder: str, code: str,
+                       expect: str, retired_root: Path, tree, node_name, archive_root: Path) -> bool:
+    """Применяет подтверждение пользователя из колонки «Выбор» листа «Файлы».
+
+    Возвращает True, если выбор распознан и операция(и) добавлены в план; иначе False —
+    выбор не понятен, пусть отработает обычная авто-логика.
+
+    Поддерживаемые значения choice:
+      - «перенести в «<папка>»»      -> OP_MOVE в указанную папку;
+      - «переименовать в «<имя>»»    -> OP_RENAME на указанное имя в той же папке;
+      - «в исключённую»              -> OP_TO_RETIRED (структура папок + дата, ТЗ 6.6/10);
+      - иначе (свободный ввод)       -> трактуем как новое имя файла -> OP_RENAME.
+    """
+    import re as _re
+    choice = choice.strip()
+    if not choice:
+        return False
+
+    # «перенести в «...»»
+    m = _re.match(r'^\s*перенести\s+в\s+«([^»]+)»\s*$', choice)
+    if m:
+        dst_folder = m.group(1).strip()
+        if dst_folder == ROOT_LABEL:
+            dst_folder = ""
+        dst = archive_root / dst_folder / src.name if dst_folder else archive_root / src.name
+        if dst != src:
+            plan.add(OP_MOVE, str(src), str(dst), code=code)
+        return True
+
+    # «переименовать в «...»» — указано имя файла
+    m = _re.match(r'^\s*переименовать\s+в\s+«([^»]+)»\s*$', choice)
+    if m:
+        new_name = m.group(1).strip()
+        dst = src.parent / new_name
+        if dst != src:
+            plan.add(OP_RENAME, str(src), str(dst), code=code)
+        return True
+
+    # «в исключённую»
+    if "исключённую" in choice.lower() or "исключенную" in choice.lower():
+        dst = retired_target(retired_root, folder, src.name, code)
+        plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
+        return True
+
+    # В "Выбор" введён код НФ (напр. «НФ-00014553» или «НФ-00014553 (Ванна котломоечная)»):
+    # применяем к файлу БЕЗ кода — определяем имя и папку по УНФ, переименовываем и переносим.
+    if not code:
+        m = _re.search(r'(НФ-\d{8})', choice)
+        if m:
+            sel_code = m.group(1)
+            sel = None
+            if tree is not None and sel_code in getattr(tree, 'nodes', {}):
+                node = tree.nodes[sel_code]
+                if hasattr(node, 'is_group') and not node.is_group:
+                    sel = node
+            if sel is None:
+                plan.skip(f"код {sel_code} из «Выбор» не найден в УНФ (или это группа)", str(src))
+                return True
+            name = sel.name.strip()
+            rel = group_path(tree, sel_code)
+            new_name = f"{sel_code} {name}"
+            # оставляем расширение исходного файла
+            import os as _os
+            ext = _os.path.splitext(src.name)[1]
+            if not new_name.lower().endswith(ext.lower()):
+                new_name += ext
+            # переименование (в текущей папке) + перенос в целевую папку группы, если она отличается
+            dst_rename = src.parent / new_name
+            if dst_rename != src:
+                plan.add(OP_RENAME, str(src), str(dst_rename), code=sel_code)
+            if rel:
+                dst_folder = archive_root / rel
+                dst = dst_folder / new_name
+                if dst != src:
+                    plan.add(OP_MOVE, str(src.parent / new_name) if dst_rename != src else str(src),
+                             str(dst), code=sel_code)
+            return True
+
+    # Свободный ввод: считаем, что это новое имя файла (в текущей папке).
+    new_name = choice.strip()
+    if new_name and new_name != src.name:
+        # имя может прийти с расширением или без; сохраняем как ввели
+        dst = src.parent / new_name
+        if dst != src:
+            plan.add(OP_RENAME, str(src), str(dst), code=code)
+        return True
+    return False
+
+
 def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
     """
     Читает отчёт этапа 2 (Excel) и формирует план операций БЕЗ применения.
@@ -513,6 +618,51 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             return n.name.strip() if not n.is_group else None
         return None
 
+    # --- Лист «Дубли по коду» читаем ПЕРВЫМ, чтобы знать, какие файлы уходят в Исключённую.
+    # Файл, являющийся дублем одного изделия, НЕ должен получать операцию переименования/
+    # переноса в «Готовой» — он идёт только в Исключённую и там переименовывается по шаблону.
+    # Это исключает двойное действие (переименование + в Исключённую) на один файл и
+    # коллизии, когда несколько файлов одного кода переименовываются в одинаковое имя.
+    dup_to_retired_src = set()
+    if "Дубли по коду" in wb.sheetnames:
+        ws = wb["Дубли по коду"]
+        rows = list(ws.iter_rows(values_only=True))
+        header = rows[0]
+        col = {name: i for i, name in enumerate(header)}
+        def gd(row, key):
+            i = col.get(key)
+            return row[i] if i is not None and i < len(row) else None
+        # группируем по коду; в Исключённую идут все, кроме самого свежего по дате
+        groups = {}
+        for row in rows[1:]:
+            if not row or not row[0]:
+                continue
+            code = str(gd(row, "Код") or "").strip()
+            fname = str(gd(row, "Файл") or "")
+            folder = str(gd(row, "Папка на диске") or "")
+            modified = str(gd(row, "Изменён") or "")
+            groups.setdefault(code, []).append((folder, fname, modified))
+        import datetime as _dt
+        def _mtime(s):
+            try:
+                return _dt.datetime.strptime(s.strip(), "%Y-%m-%d %H:%M")
+            except Exception:
+                return _dt.datetime.min
+        for code, items in groups.items():
+            if len(items) < 2:
+                continue
+            items_sorted = sorted(items, key=lambda it: _mtime(it[2]), reverse=True)
+            # самый свежий остаётся; остальные -> в Исключённую
+            for folder, fname, _mod in items_sorted[1:]:
+                if _count_codes(fname) > 1:
+                    continue
+                folder = "" if folder == ROOT_LABEL else folder
+                src = archive_root / folder / fname if folder else archive_root / fname
+                dup_to_retired_src.add(str(src))
+                # в Исключённую с сохранением структуры папок + дата/время в имени (ТЗ 6.6/10)
+                dst = retired_target(retired_root, folder, fname, code)
+                plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
+
     # --- Лист «Файлы» ---
     if "Файлы" in wb.sheetnames:
         ws = wb["Файлы"]
@@ -530,11 +680,24 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
             folder = str(g(row, "Папка на диске") or "")
             code = str(g(row, "Код") or "").strip()
             expect = str(g(row, "Ожидаемая папка") or "").strip()
+            choice = str(g(row, "Выбор") or "").strip()
             # «(корень архива)» — это метка корня, а не подпапка: такой folder трактуем как пустой
             folder = "" if folder == ROOT_LABEL else folder
             src = archive_root / folder / fname if folder else archive_root / fname
             if src.name.startswith("_"):
                 continue
+            # Файл — дубль (уходит в Исключённую по листу «Дубли по коду»). Здесь его НЕ
+            # переименовываем и НЕ переносим: он получит только операцию в Исключённую
+            # (из блока «Дубли по коду» ниже) и там переименуется по шаблону исключённого.
+            if str(src) in dup_to_retired_src:
+                continue
+            # ПОДТВЕРЖДЕНИЕ ПОЛЬЗОВАТЕЛЯ в колонке «Выбор» имеет приоритет над авто-логикой.
+            # Значение — одно из подготовленных этапом 2 или свободный ввод имени файла.
+            if choice:
+                ok = _apply_file_choice(plan, choice, src, folder, code, expect, retired_root,
+                                        tree, node_name, archive_root)
+                if ok:
+                    continue
             # признак вывода в исключённую (с сохранением структуры папок и датой, ТЗ 6.6/10);
             # файлы с несколькими кодами не трогаем (неоднозначность -> на ручное решение)
             if is_retired_name(fname) and _count_codes(fname) <= 1:
@@ -571,48 +734,6 @@ def build_plan_from_report(report_path, archive_root: Path, tree=None) -> Plan:
                     dst = src.parent / full_name
                     if dst != src:
                         plan.add(OP_RENAME, str(src), str(dst), code=code)
-
-    # --- Лист «Дубли по коду» ---
-    if "Дубли по коду" in wb.sheetnames:
-        ws = wb["Дубли по коду"]
-        rows = list(ws.iter_rows(values_only=True))
-        header = rows[0]
-        col = {name: i for i, name in enumerate(header)}
-        def g(row, key):
-            i = col.get(key)
-            return row[i] if i is not None and i < len(row) else None
-        # группируем по коду
-        groups = {}
-        for row in rows[1:]:
-            if not row or not row[0]:
-                continue
-            code = str(g(row, "Код") or "").strip()
-            fname = str(g(row, "Файл") or "")
-            folder = str(g(row, "Папка на диске") or "")
-            modified = str(g(row, "Изменён") or "")
-            content = str(g(row, "Содержимое") or "")
-            groups.setdefault(code, []).append((folder, fname, modified, content))
-        for code, items in groups.items():
-            if len(items) < 2:
-                continue
-            # молодой = самый поздний по дате; все остальные -> исключённая
-            def keyf(it):
-                s = it[2].strip()
-                try:
-                    import datetime
-                    return datetime.datetime.strptime(s, "%Y-%m-%d %H:%M")
-                except Exception:
-                    return datetime.datetime.min
-            items_sorted = sorted(items, key=keyf, reverse=True)
-            for folder, fname, _mod, _c in items_sorted[1:]:
-                # файлы с несколькими кодами в исключённую автоматически не уходят
-                if _count_codes(fname) > 1:
-                    continue
-                folder = "" if folder == ROOT_LABEL else folder
-                src = archive_root / folder / fname if folder else archive_root / fname
-                # сохраняем структуру папок + дата/время в имени (ТЗ 6.6/10)
-                dst = retired_target(retired_root, folder, fname, code)
-                plan.add(OP_TO_RETIRED, str(src), str(dst), code=code)
 
     # --- Лист «Предложения по папкам» ---
     # Переименование/перемещение папок по выбору пользователя (ТЗ 9.2).

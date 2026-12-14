@@ -250,10 +250,32 @@ def main(argv=None) -> int:
                               i.suggestion, variants_text, ""])   # последняя — колонка «Выбор»
     proposal_rows.sort(key=lambda r: (r[3], r[0].casefold()))
 
+    # Варианты «Выбор» для колонки подтверждения на листе «Файлы». Определяются по виду
+    # и рекомендации, чтобы пользователь выбрал действие из подготовленных (или ввёл своё).
+    def _file_choice_variants(fd) -> list:
+        kind = fd.kind
+        v = []
+        if kind == "файл не на своём месте" and fd.expected_folder:
+            v.append(f"перенести в «{fd.expected_folder}»")
+        if (kind == "код не в начале имени файла"
+                or kind == "название в имени файла отличается от УНФ"
+                or "переименовать по артикулу, найденному внутри архива" in kind
+                or ("формат" in kind and fd.codes and fd.suggestion)):
+            if fd.suggestion:
+                v.append(f"переименовать в «{fd.suggestion}»")
+        if "вне области работы" in kind:
+            v.append("в исключённую")
+        if not v and fd.suggestion:
+            v.append(fd.suggestion)
+        return v
+
     file_rows = []
     for fd in findings:
+        variants = _file_choice_variants(fd)
+        choice = ""           # колонка «Выбор» — заполняет пользователь
         file_rows.append([fd.severity, fd.kind, fd.file.name, fd.file.folder or ROOT_LABEL, fd.folder_status,
                           ", ".join(fd.codes), fd.expected_folder, fd.detail, fd.suggestion,
+                          " | ".join(variants), choice,
                           round(fd.file.size / 1024), fmt_time(fd.file.mtime)])
     file_rows.sort(key=lambda r: (SEVERITY_ORDER[r[0]], r[1], r[3].casefold(), r[2].casefold()))
 
@@ -327,10 +349,24 @@ def main(argv=None) -> int:
         ws_prop.add_data_validation(d)
         d.add(ws_prop.cell(row=rr, column=7))
     if not args.folders_only:
-        write_table(wb, "Файлы",
+        ws_files = write_table(wb, "Файлы",
                     ["Серьёзность", "Вид", "Файл", "Папка на диске", "Статус папки", "Код", "Ожидаемая папка",
-                     "Подробности", "Рекомендация", "Размер КБ", "Изменён"],
-                    file_rows, [9.71, 21.86, 54.57, 23.29, 14.43, 14.86, 23.29, 33.57, 26.29, 8.57, 17.0], severity_col=0)
+                     "Подробности", "Рекомендация", "Варианты (действия)", "Выбор", "Размер КБ", "Изменён"],
+                    file_rows, [9.71, 21.86, 54.57, 23.29, 14.43, 14.86, 23.29, 33.57, 26.29, 34.0, 11.0,
+                                8.57, 17.0], severity_col=0)
+        # выпадашка в колонке «Выбор» (K): варианты из колонки «Варианты (действия)» (J)
+        # той же строки, разделённые « | ». Пустая ячейка = пропуск, свободный ввод разрешён.
+        from openpyxl.worksheet.datavalidation import DataValidation
+        for rr in range(2, 2 + len(file_rows)):
+            cell_variants = ws_files.cell(row=rr, column=10).value or ""
+            options = [v.strip() for v in str(cell_variants).split("|") if v.strip()]
+            if not options:
+                continue
+            d = DataValidation(type="list", formula1='"' + ",".join(options) + '"',
+                               allow_blank=True, showErrorMessage=False, showInputMessage=True)
+            d.errorStyle = "warning"
+            ws_files.add_data_validation(d)
+            d.add(ws_files.cell(row=rr, column=11))
         write_table(wb, "Дубли по коду",
                     ["Группа", "Код", "Где лежат", "Содержимое", "Папка на диске", "Файл", "Размер КБ", "Изменён",
                      "Ожидаемая папка"], dup_rows, [8, 14, 16, 40, 60, 50, 10, 16, 60])
