@@ -375,9 +375,21 @@ def find_code_by_article_in_tree(name: str, tree) -> str:
     target = norm(art)
     if len(target) < 5:
         return ""
+    def is_retired_node(node):
+        # Узел, выведенный из обращения: имя начинается с `!` и/или `X`/`x` (кириллица/латиница,
+        # любой регистр). Такие дубли-коды одного артикула (напр. «Стол упаковки … КО» и
+        # «Х Стол упаковки … КО») не должны создавать неоднозначность при поиске по артикулу.
+        nm = (getattr(node, "name", "") or "").lstrip()
+        i = 0
+        while i < len(nm) and nm[i] in "!XxХх":
+            i += 1
+        return i > 0
+
     matches = []
     for node in tree.nodes.values():
         if getattr(node, "is_group", True) or not getattr(node, "article", ""):
+            continue
+        if is_retired_node(node):
             continue
         nn = norm(node.article)
         if len(nn) >= 5 and (nn.startswith(target) or target.startswith(nn)):
@@ -390,7 +402,11 @@ def detect_code_inside_archive(file, root, tree) -> str:
     """Пытается найти код НФ-XXXXXXXX или артикул внутри архива файла без кода в имени.
     Возвращает код (если сошёлся с УНФ) или пустую строку. root — корень архива, tree — дерево УНФ."""
     import os as _os
-    p = _os.path.join(str(root), file.folder, file.name) if file.folder else _os.path.join(str(root), file.name)
+    # Путь строим через Path (а не os.path.join), чтобы корректно обрабатывать `file.folder`
+    # с разделителем «/» на Windows. os.path.join смешивает «\» и «/» и даёт неверный путь,
+    # из-за чего архив не открывался и распознавание «без кода» по артикулу не срабатывало.
+    from pathlib import Path as _Path
+    p = str(_Path(str(root)) / (file.folder or "") / file.name)
     lst = archive_namelist(p)
     if not lst:
         return ""
@@ -398,6 +414,11 @@ def detect_code_inside_archive(file, root, tree) -> str:
     arts = set()
     for entry in lst:
         base = _os.path.basename(str(entry))
+        # Временные lock-файлы (~$…, обычно от Word/Excel) артикулом чертёжа не являются;
+        # их наличие (напр. ~$ПНС2У-…-00.000) иначе создаёт ложный «второй главный артикул»
+        # и мешает однозначному распознаванию. Пропускаем такие записи.
+        if base.startswith("~$"):
+            continue
         a = article_from_basename(base)
         if a:
             arts.add(a)
@@ -407,14 +428,22 @@ def detect_code_inside_archive(file, root, tree) -> str:
     # Прямой код НФ в оглавлении — приоритет (уже код, не артикул).
     if nf_codes:
         return nf_codes[0]
-    # Правило: главный артикул в многосоставном архиве — тот, что оканчивается
-    # на `.00.000` (сборочный чертёж изделия); `-01.00.003`, `-01.00.006` —
-    # второстепенные узлы/детали и в расчёт главного не берутся.
-    mains = [a for a in arts if re.search(r"\.00\.000$", a)]
-    if len(mains) != 1:
-        # 0 — нет главного чертежа; >1 — неоднозначно. Не распознаём надёжно.
-        return ""
-    return find_code_by_article_in_tree(mains[0], tree)
+    # По каждому найденному артикулу ищем действующий код в УНФ (retired-узлы исключаются).
+    # Изделие распознаём только если ВСЕ артикулы архива дают один и тот же единственный код:
+    #   - в архиве один артикул (стол упаковки, ванна) -> это изделие;
+    #   - в архиве несколько артикулов (изделие + подсборки/детали) -> все должны вести
+    #     к одному коду, чтобы распознавание оставалось однозначным.
+    # Это заменяет прежнее отсечение «главного артикула по 00.000$»: подсборки вида
+    # «-01.00.000» у одних изделий тоже являются чертежом изделия (СТУ-КО-…-01.00.000),
+    # так что regex-фильтр был ненадёжен — важна связка артикул <-> код в УНФ.
+    codes = set()
+    for a in arts:
+        c = find_code_by_article_in_tree(a, tree)
+        if c:
+            codes.add(c)
+    if len(codes) == 1:
+        return codes.pop()
+    return ""
 
 
 def find_codes(name: str):
