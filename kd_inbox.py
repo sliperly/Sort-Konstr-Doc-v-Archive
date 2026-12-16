@@ -57,7 +57,17 @@ def build_inbox_plan(inbox: Path, archive_root: Path, tree, texts=None):
 
     # дерево пути: code -> parts берём из build_scope через этап 1
     from kd_stage1 import build_scope
+    # Scope для ВХОДЯЩИХ включаем и недействительные изделия: конструктор положил архив
+    # с кодом, числящимся в УНФ, — такой архив раскладываем по месту, даже если изделие
+    # недействительное. build_scope отбрасывает invalid-изделия, поэтому полный обход ниже.
     root_codes, scope = build_scope(tree)
+    full_scope = dict(scope)
+    root_code = tree.root_code() if hasattr(tree, "root_code") else None
+    if root_code is not None:
+        for node, parts in tree.walk(root_code):
+            if node.code not in full_scope:
+                full_scope[node.code] = (node, parts)
+    scope = full_scope
     # scope[code] = (node, parts). parts — сегменты папки относительно корня архива.
     def target_parts(code: str):
         entry = scope.get(code)
